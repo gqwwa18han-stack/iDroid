@@ -13,7 +13,8 @@ mkdir -p "$O"
 T="$O/idroid-location.new"
 rm -f "$T"
 trap 'rm -f "$T"' EXIT
-xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -Wall -fobjc-arc \
+IOS_MIN="${IOS_MIN:-$(xcrun --sdk iphoneos --show-sdk-version)}"
+xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min="$IOS_MIN" -O1 -Wall -fobjc-arc \
   -framework Foundation -framework CoreLocation -framework ExternalAccessory guest/location/idroid-location.m -o "$T"
 codesign -f -s - --entitlements guest/location/entitlements.plist "$T"
 mv "$T" "$O/idroid-location"

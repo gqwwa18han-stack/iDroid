@@ -175,7 +175,7 @@ PY
 
 build_bundle() {
     local SRC=$RVG/guest/bundle OUT=$GPU_OUT/bundle COMPAT=$REPO/gpu/bundle/compat
-    local SDK MIN=${IOS_MIN:-27.0} JOBS=${JOBS:-10} OBJ=$GPU_OUT/bundle/obj
+    local SDK MIN=${IOS_MIN:-$(xcrun --sdk iphoneos --show-sdk-version)} JOBS=${JOBS:-10} OBJ=$GPU_OUT/bundle/obj
     SDK=$(xcrun --sdk iphoneos --show-sdk-path)
     mkdir -p "$OBJ"
     local COMMON="-arch arm64e -isysroot $SDK -miphoneos-version-min=$MIN -std=c++17 -Os -Wall -Wextra -Werror \
@@ -253,7 +253,7 @@ build_bundle() {
         -Wl,-objc_stubs_small -bundle -undefined dynamic_lookup \
         -framework Metal -framework Foundation -framework IOKit -framework IOSurface \
         -F "$COMPAT" -framework IOGPU "$OBJ"/*.o "$OBJ/watch-compat.obj" -o "$W/reims-graphics.ios"
-    xcrun vtool -set-build-version watchos "${WATCHOS_MIN:-27.0}" "${WATCHOS_MIN:-27.0}" -replace \
+    xcrun vtool -set-build-version watchos "${WATCHOS_MIN:-$MIN}" "${WATCHOS_MIN:-$MIN}" -replace \
         -output "$W/reims-graphics" "$W/reims-graphics.ios"
     rm "$W/reims-graphics.ios"
     sed -e 's/MacOSX/WatchOS/' "$SRC/Info.plist" > "$W/Info.plist"

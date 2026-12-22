@@ -22,7 +22,8 @@ if [ ! -f "$IOS_HEADERS/AudioServerPlugIn.h" ]; then
   done
   set -- -idirafter "$EXTRA"
 fi
-xcrun -sdk iphoneos clang "$@" -arch arm64e -miphoneos-version-min=27.0 -O1 -g -Wall -Wno-unused-parameter -bundle \
+IOS_MIN="${IOS_MIN:-$(xcrun --sdk iphoneos --show-sdk-version)}"
+xcrun -sdk iphoneos clang "$@" -arch arm64e -miphoneos-version-min="$IOS_MIN" -O1 -g -Wall -Wno-unused-parameter -bundle \
   -framework CoreFoundation -framework CoreAudio -lobjc guest/audio/idroid_audio.c -o "$O/iDroidAudio"
 rm -rf "$O/iDroidAudio.dSYM"
 # dyld loads nothing unsigned; any signature does (ad hoc, in the binary).

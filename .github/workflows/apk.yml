@@ -73,7 +73,7 @@ jobs:
             scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle .github/workflows/apk.yml)
           [ -n "$INPUTS" ]
-          echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "key=ios-macos26-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
@@ -84,14 +84,20 @@ jobs:
   ios:
     needs: ios-kept
     if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
         run: |
-          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          if [ -d "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" ]; then
+            DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          else
+            DEVELOPER_DIR=$(ls -d /Applications/Xcode_*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)
+            [ -n "$DEVELOPER_DIR" ] || DEVELOPER_DIR=$(xcode-select -p)
+          fi
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEVELOPER_DIR" xcodebuild -version
           DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
 
       # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
@@ -103,9 +109,25 @@ jobs:
             build/gpu/bundle/reims-graphics.bundle
             build/gpu/bundle-watch/reims-graphics.bundle
             build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+          key: bundle-macos26-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      # Cache non-store iOS guest daemons separately so guest/store/ edits only rebuild guest-store.
+      - uses: actions/cache@v6
+        id: guest-base
+        with:
+          path: |
+            build/camera
+            build/guest-airplay
+            build/guest-audio
+            build/guest-audio-mac
+            build/guest-gamepad
+            build/guest-installer
+            build/guest-dns
+            build/guest-location
+          key: guest-base-macos26-${{ hashFiles('guest/airplay/**', 'guest/audio/**', 'guest/camera/**', 'guest/carplay/**', 'guest/clipboard/**', 'guest/dns/**', 'guest/gamepad/**', 'guest/installer/**', 'guest/location/**', 'guest/maps/**', 'guest/panel/**', 'guest/share/**', 'site/idroid-logo.svg', 'scripts/build-camera.sh', 'scripts/build-airplay.sh', 'scripts/build-audio.sh', 'scripts/build-gamepad.sh', 'scripts/build-installer.sh', 'scripts/build-dns.sh', 'scripts/build-location.sh') }}
 
       - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and location daemon
+        if: steps.guest-base.outputs.cache-hit != 'true'
         run: |
           scripts/build-camera.sh
           scripts/build-airplay.sh

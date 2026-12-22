@@ -59,7 +59,8 @@ else
   git -C "$APPLE_AUTH_DIR" apply "$PATCH_FILE"
 fi
 
-SDK_FLAGS="-arch arm64e -miphoneos-version-min=27.0"
+IOS_MIN="${IOS_MIN:-$(xcrun --sdk iphoneos --show-sdk-version)}"
+SDK_FLAGS="-arch arm64e -miphoneos-version-min=$IOS_MIN"
 CC="xcrun -sdk iphoneos clang $SDK_FLAGS"
 CXX="xcrun -sdk iphoneos clang++ $SDK_FLAGS"
 AR="$(xcrun -sdk iphoneos -f ar)"
