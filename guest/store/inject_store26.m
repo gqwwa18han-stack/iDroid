@@ -7257,6 +7257,30 @@ rw_account_is_local(id acct)
 	return false;
 }
 
+static bool
+rw_account_is_active_itunes(id acct, id mediaType)
+{
+	if (acct == nil || rw_account_is_local(acct)) {
+		return false;
+	}
+	SEL sbSel = sel_registerName("ams_isSandboxAccount");
+	if ([acct respondsToSelector:sbSel] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(acct, sbSel) != NO) {
+		return false;
+	}
+	if (mediaType != nil) {
+		SEL actMediaSel = sel_registerName("ams_isActiveForMediaType:");
+		if ([acct respondsToSelector:actMediaSel]) {
+			return ((BOOL (*)(id, SEL, id))objc_msgSend)(acct, actMediaSel, mediaType) != NO;
+		}
+	}
+	SEL activeSel = sel_registerName("isActive");
+	if ([acct respondsToSelector:activeSel]) {
+		return ((BOOL (*)(id, SEL))objc_msgSend)(acct, activeSel) != NO;
+	}
+	return true;
+}
+
 static id
 rw_resolve_storefront_value(id was, bool allow_sync_authoritative, const char *src)
 {
@@ -7283,7 +7307,14 @@ hook_ams_storefront(id self, SEL _cmd)
 	}
 	t_in_sf_hook++;
 	bool is_local = rw_account_is_local(self);
-	id ret = rw_resolve_storefront_value(was, !is_local, "ACAccount.ams_storefront");
+	id ret = nil;
+	if (is_local) {
+		ret = rw_resolve_storefront_value(was, false, "ACAccount.ams_storefront");
+	} else if (rw_account_is_active_itunes(self, nil)) {
+		ret = rw_resolve_storefront_value(was, true, "ACAccount.ams_storefront");
+	} else {
+		ret = was;
+	}
 	t_in_sf_hook--;
 	return ret;
 }
@@ -7298,7 +7329,14 @@ hook_ams_storefront_media(id self, SEL _cmd, id mediaType)
 	}
 	t_in_sf_hook++;
 	bool is_local = rw_account_is_local(self);
-	id ret = rw_resolve_storefront_value(was, !is_local, "ACAccount.ams_storefrontForMedia");
+	id ret = nil;
+	if (is_local) {
+		ret = rw_resolve_storefront_value(was, false, "ACAccount.ams_storefrontForMedia");
+	} else if (rw_account_is_active_itunes(self, mediaType)) {
+		ret = rw_resolve_storefront_value(was, true, "ACAccount.ams_storefrontForMedia");
+	} else {
+		ret = was;
+	}
 	t_in_sf_hook--;
 	return ret;
 }
@@ -7311,7 +7349,7 @@ hook_ams_set_storefront(id self, SEL _cmd, id sf)
 	}
 	if (t_in_sf_hook == 0) {
 		t_in_sf_hook++;
-		if (!rw_account_is_local(self)) {
+		if (rw_account_is_active_itunes(self, nil)) {
 			rw_sync_storefront(sf, "ACAccount.ams_setStorefront");
 		}
 		t_in_sf_hook--;
@@ -7326,7 +7364,7 @@ hook_ams_set_storefront_media(id self, SEL _cmd, id sf, id mediaType)
 	}
 	if (t_in_sf_hook == 0) {
 		t_in_sf_hook++;
-		if (!rw_account_is_local(self)) {
+		if (rw_account_is_active_itunes(self, mediaType)) {
 			rw_sync_storefront(sf, "ACAccount.ams_setStorefrontMedia");
 		}
 		t_in_sf_hook--;
@@ -20163,7 +20201,10 @@ rw_poll_cfg_session(uint64_t dsid, int max_polls, NSString **outReason, NSString
 					}
 				}
 			}
-			if (cst == 200L || cst != 202L) {
+			if (cst == 200L) {
+				break;
+			}
+			if (cst != 202L && !rw_cfg_poll_should_grace_404(max_polls, poll, cst, reason.UTF8String)) {
 				break;
 			}
 			usleep(150000);
@@ -20323,11 +20364,13 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 	    !has_songs && has_auth_dialog && dlg_is_free && dsid > 0ULL) {
 		cfgSessionHttp = rw_poll_cfg_session(dsid, 1, &cfgSessionReason,
 		    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
-		cfgSessionPolled = true;
+		cfgSessionPolled = (cfgSessionHttp != 202L);
 	}
+	bool round1CfgReady = rw_dd_cfg_session_ready_for_round1(
+	    cfgSessionHttp, cfgSessionReason.UTF8String);
 	if (!rw_dd_should_fallback_native_buy_dialog_ex(
 	        g_is_appstored, t_in_dd_fetch > 0, has_songs, has_auth_dialog,
-	        req_has_authed, dlg_is_free, (cfgSessionHttp == 200L), false)) {
+	        req_has_authed, dlg_is_free, round1CfgReady, false)) {
 		if (task != nil) objc_setAssociatedObject(task, &kRwTaskNativeBuyFallbackKey, [NSNull null], OBJC_ASSOCIATION_RETAIN);
 		return data;
 	}
@@ -20462,6 +20505,12 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 				if (st2fa == 202L || st2fa == 200L) {
 					cfgSessionHttp = rw_poll_cfg_session(dsid, 300, &cfgSessionReason,
 					    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
+					if (cfgSessionHttp == 200L && cfgCs0Tok.length > 0u) {
+						pthread_mutex_lock(&g_daap_auth_mu);
+						g_daap_cfg_at_ms = 0LL;
+						g_daap_cfg_ttl_ms = 0LL;
+						pthread_mutex_unlock(&g_daap_auth_mu);
+					}
 					rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session_after_2fa dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
 					    (unsigned long long)dsid, cfgSessionHttp, cfgSessionReason.UTF8String ?: "none",
 					    cfgCs0Tok.length > 0u ? 1 : 0, cfgCs0Cookie.length > 0u ? 1 : 0);
@@ -20871,6 +20920,14 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 				NSString *erasePath = [NSString stringWithFormat:@"/store/cfg_erase?dsid=%llu",
 				    (unsigned long long)dsid];
 				(void)rw_anisette_loopback_req(@"POST", erasePath, nil, nil, &stErase);
+				pthread_mutex_lock(&g_daap_auth_mu);
+				g_daap_cfg_at_ms = 0LL;
+				g_daap_cfg_ttl_ms = 0LL;
+				g_daap_cfg_tok = nil;
+				g_daap_cfg_cookie = nil;
+				g_daap_cfg_guid = nil;
+				g_daap_use_cfg_until_ms = 0LL;
+				pthread_mutex_unlock(&g_daap_auth_mu);
 				rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session erased stale session dsid=%llu req_http=%ld st=%ld fail=%.20s erase_http=%ld\n",
 				    (unsigned long long)dsid, stCs0, diagCs0.plist_status, diagCs0.fail, stErase);
 			}

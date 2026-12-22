@@ -972,16 +972,40 @@ static void test_cfg_session_restore_ttl() {
   check(!rw_daap_should_replace_xtoken(false, false, "none"),
         "MZPurchaseDaap skips empty token source");
 
-  check(rw_cfg_auth_client_dedup_ms(200L) == 60000LL,
-        "cfg_auth client dedup is 60s after 200 cached/ok");
-  check(rw_cfg_auth_client_dedup_ms(202L) == 15000LL,
-        "cfg_auth client dedup is 15s after 202 pending");
-  check(rw_cfg_auth_client_dedup_ms(409L) == 5000LL,
-        "cfg_auth client dedup is 5s after non-200/202");
+  check(rw_cfg_auth_client_dedup_ms(200L) == 3000LL,
+        "cfg_auth client dedup is 3s burst-debounce after 200 cached/ok");
+  check(rw_cfg_auth_client_dedup_ms(202L) == 3000LL,
+        "cfg_auth client dedup is 3s burst-debounce after 202 pending");
+  check(rw_cfg_auth_client_dedup_ms(409L) == 2000LL,
+        "cfg_auth client dedup is 2s after non-200/202");
   check(rw_cfg_auth_server_dedup_ms(true) == 60000LL,
         "cfg_auth server dedup is 60s after success");
   check(rw_cfg_auth_server_dedup_ms(false) == 2000LL,
         "cfg_auth server dedup is 2s after failure");
+  check(rw_cfg_auth_should_retry_net_error(0L, 0u) &&
+            rw_cfg_auth_should_retry_net_error(0L, 2u) &&
+            !rw_cfg_auth_should_retry_net_error(0L, 3u) &&
+            !rw_cfg_auth_should_retry_net_error(200L, 0u),
+        "cfg_auth retries up to 3 transient http=0 network drops");
+  check(rw_dd_cfg_session_ready_for_round1(200L, "ok"),
+        "Round-1 free takeover ready when cfg_session cached (200)");
+  check(rw_dd_cfg_session_ready_for_round1(202L, "none"),
+        "Round-1 free takeover ready when cfg_auth in-flight (202)");
+  check(rw_dd_cfg_session_ready_for_round1(404L, "needs_2fa"),
+        "Round-1 free takeover ready when cfg_auth waiting for 2FA");
+  check(!rw_dd_cfg_session_ready_for_round1(404L, "needs_2fa_expired"),
+        "Round-1 free takeover skips expired 2FA state");
+  check(!rw_dd_cfg_session_ready_for_round1(404L, "none"),
+        "Round-1 free takeover skips empty cfg_session");
+  check(rw_cfg_poll_should_grace_404(200, 0, 404L, "none") &&
+            rw_cfg_poll_should_grace_404(200, 9, 404L, "erased") &&
+            rw_cfg_poll_should_grace_404(200, 0, 404L, "needs_2fa_expired"),
+        "cfg_session poll waits brief grace window for async cfg_auth submission");
+  check(!rw_cfg_poll_should_grace_404(1, 0, 404L, "none") &&
+            !rw_cfg_poll_should_grace_404(200, 10, 404L, "none") &&
+            !rw_cfg_poll_should_grace_404(200, 0, 404L, "needs_2fa") &&
+            !rw_cfg_poll_should_grace_404(200, 0, 404L, "rejected_st_-1_ec_0"),
+        "cfg_session poll exits immediately on single poll, grace expiry, 2FA, or terminal failure");
   check(rw_cfg_auth_max_decoys(true) == 20u,
         "cfg_auth attempt 1 retries up to 20 shield decoys");
   check(rw_cfg_auth_max_decoys(false) == 28u,
@@ -1093,6 +1117,12 @@ static void test_cfg_session_restore_ttl() {
         "cfg session not stale on 9610 even with dialog keys");
   check(!rw_dd_cfg_session_is_stale(200L, -1L, "2019", "cancel-purchase-batch,dialog"),
         "cfg session not stale on paid-item 2019 even with dialog keys");
+  check(!rw_dd_cfg_session_is_stale(200L, -1L, "2038", "cancel-purchase-batch,dialog"),
+        "cfg session not stale on terms-change 2038 even with dialog keys");
+  check(!rw_dd_cfg_session_is_stale(200L, -1L, "2040", "cancel-purchase-batch,dialog"),
+        "cfg session not stale on storefront-mismatch 2040 even with dialog keys");
+  check(!rw_dd_cfg_session_is_stale(200L, 5002L, "5002", "cancel-purchase-batch,dialog"),
+        "cfg session not stale on unrelated failure 5002 even with dialog keys");
   check(!rw_dd_cfg_session_is_stale(200L, -1L, "", "dialog,customerMessage"),
         "cfg session not stale on dialog without cancel-purchase-batch");
 

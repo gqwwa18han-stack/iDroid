@@ -1607,19 +1607,43 @@ rw_cfg_auth_should_adopt_set_storefront(
 static inline int64_t
 rw_cfg_auth_client_dedup_ms(long last_http)
 {
-	if (last_http == 200L) {
-		return 60000LL;
+	if (last_http == 200L || last_http == 202L) {
+		return 3000LL;
 	}
-	if (last_http == 202L) {
-		return 15000LL;
-	}
-	return 5000LL;
+	return 2000LL;
 }
 
 static inline int64_t
 rw_cfg_auth_server_dedup_ms(bool last_ok)
 {
 	return last_ok ? 60000LL : 2000LL;
+}
+
+static inline bool
+rw_cfg_auth_should_retry_net_error(long http_st, unsigned net_err_count)
+{
+	return http_st == 0L && net_err_count < 3u;
+}
+
+static inline bool
+rw_dd_cfg_session_ready_for_round1(long http_status, const char *reason)
+{
+	if (http_status == 200L || http_status == 202L) {
+		return true;
+	}
+	return http_status == 404L && reason != NULL && strcmp(reason, "needs_2fa") == 0;
+}
+
+static inline bool
+rw_cfg_poll_should_grace_404(int max_polls, int poll, long http_status, const char *reason)
+{
+	if (max_polls <= 1 || http_status != 404L || poll < 0 || poll >= 10) {
+		return false;
+	}
+	return reason == NULL || reason[0] == '\0' ||
+	       strcmp(reason, "none") == 0 ||
+	       strcmp(reason, "erased") == 0 ||
+	       strcmp(reason, "needs_2fa_expired") == 0;
 }
 
 static inline unsigned
@@ -1771,7 +1795,11 @@ rw_dd_cfg_session_is_stale(
 	     strcmp(fail_str, "2042") == 0 || strcmp(fail_str, "-5000") == 0)) {
 		return true;
 	}
-	if (http_status == 200L && keys_str != NULL &&
+	bool has_other_fail = (fail_str != NULL && fail_str[0] != '\0' &&
+	    strcmp(fail_str, "0") != 0 && strcmp(fail_str, "none") != 0);
+	bool has_other_status = (plist_status > 0L);
+	if (!has_other_fail && !has_other_status &&
+	    http_status == 200L && keys_str != NULL &&
 	    strstr(keys_str, "dialog") != NULL &&
 	    strstr(keys_str, "cancel-purchase-batch") != NULL) {
 		return true;

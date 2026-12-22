@@ -69,8 +69,9 @@ extern char **environ;
 #define RW_ANI_DEFAULT_PORT        6969u
 #define RW_ANI_DEFAULT_STATE_DIR   "/private/var/hakios_sapd/adi"
 #define RW_ANI_PROFILE_NAME        "adi.pb"
-#define RW_ANI_CFG_SESSION_TTL_MS  0LL  /* 0 = persist until server invalidation */
-#define RW_ANI_CFG_IN_FLIGHT_MAX_MS 35000LL
+#define RW_ANI_CFG_SESSION_TTL_MS   0LL  /* 0 = persist until server invalidation */
+#define RW_ANI_CFG_IN_FLIGHT_MAX_MS 90000LL
+#define RW_ANI_CFG_2FA_PENDING_TTL_MS 300000LL
 #define RW_ANI_STORE_PROF_NAME   "adi.pb"
 #define RW_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 #define RW_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
@@ -1515,6 +1516,7 @@ struct CfgAuthJob {
 	uint64_t dsid_hint = 0ULL;
 	std::string storefront_hint;
 	uint64_t cred_fp = 0ULL;
+	uint64_t job_gen = 0ULL;
 
 	~CfgAuthJob() {
 		if (!twofa_code.empty()) {
@@ -1627,6 +1629,14 @@ struct AnisetteState {
 	bool cfg_in_flight = false;
 	uint64_t cfg_in_flight_dsid = 0ULL;
 	int64_t cfg_in_flight_since_ms = 0LL;
+	uint64_t cfg_job_gen = 0ULL;
+
+	void clear_cfg_in_flight_locked(uint64_t gen) {
+		if (gen == 0ULL || gen == cfg_job_gen) {
+			cfg_in_flight = false;
+			cfg_in_flight_dsid = 0ULL;
+		}
+	}
 	uint64_t cfg_last_cred_fp = 0ULL;
 	int64_t cfg_last_cred_ms = 0LL;
 	bool cfg_last_cred_ok = false;
@@ -1734,7 +1744,7 @@ struct AnisetteState {
 				ok = atomic_write_file(cfg_sess_path(), enc.data(), enc.size(), 0600);
 			}
 		} catch (const std::exception &e) {
-			fprintf(stderr, "[redwood_anisetted] save_cfg_sessions encrypt error: %s\n", e.what());
+			rw_ani_diag_log("[redwood_anisetted] save_cfg_sessions encrypt error: %s\n", e.what());
 			ok = false;
 		}
 		mbedtls_platform_zeroize(plain.data(), plain.size());
@@ -1757,14 +1767,14 @@ struct AnisetteState {
 			    apple_auth::ByteView(enc.data(), enc.size()),
 			    apple_auth::ByteView(key.data(), key.size()));
 		} catch (const std::exception &e) {
-			fprintf(stderr, "[redwood_anisetted] persisted cfg_sessions decrypt error (%s), unlinking\n", e.what());
+			rw_ani_diag_log("[redwood_anisetted] persisted cfg_sessions decrypt error (%s), unlinking\n", e.what());
 			unlink(cfg_sess_path().c_str());
 			mbedtls_platform_zeroize(key.data(), key.size());
 			return;
 		}
 		mbedtls_platform_zeroize(key.data(), key.size());
 		if (plain.empty()) {
-			fprintf(stderr, "[redwood_anisetted] persisted cfg_sessions invalid/tampered, unlinking\n");
+			rw_ani_diag_log("[redwood_anisetted] persisted cfg_sessions invalid/tampered, unlinking\n");
 			unlink(cfg_sess_path().c_str());
 			return;
 		}
@@ -1825,7 +1835,8 @@ struct AnisetteState {
 			(void)save_cfg_sessions_locked();
 		}
 		if (loaded_cnt > 0u) {
-			fprintf(stderr, "[redwood_anisetted] loaded %zu persisted encrypted cfg_session(s)\n", loaded_cnt);
+			rw_ani_diag_log("[redwood_anisetted] loaded %zu persisted encrypted cfg_session(s) latest_dsid=%llu\n",
+			    loaded_cnt, (unsigned long long)cfg_latest_dsid);
 		}
 	}
 
@@ -2523,19 +2534,9 @@ struct AnisetteState {
 				prov_sessions[i].reset();
 			}
 		}
-		for (auto &kv : cfg_sessions) {
-			kv.second.wipe();
-		}
-		cfg_sessions.clear();
-		unlink(cfg_sess_path().c_str());
-		cfg_pending_2fa.wipe();
-		cfg_latest_dsid = 0ULL;
-		cfg_last_cred_fp = 0ULL;
-		cfg_last_cred_ms = 0LL;
-		cfg_last_cred_ok = false;
-		cfg_last_outcome = "erased";
+		size_t kept_cfg = cfg_sessions.size();
 		pthread_mutex_unlock(&mu);
-		fprintf(stderr, "[redwood_anisetted] erased Store AMD profile\n");
+		rw_ani_diag_log("[redwood_anisetted] erased Store AMD profile (kept %zu cfg_session(s))\n", kept_cfg);
 	}
 
 	static NSDictionary *decode_store_dict_payload(NSData *rawData) {
@@ -2977,10 +2978,10 @@ struct AnisetteState {
 
 	void run_cfg_auth_job(CfgAuthJob *raw_job) {
 		std::unique_ptr<CfgAuthJob> job(raw_job);
+		const uint64_t my_gen = job ? job->job_gen : 0ULL;
 		if (!job || g_stop) {
 			pthread_mutex_lock(&mu);
-			cfg_in_flight = false;
-			cfg_in_flight_dsid = 0ULL;
+			clear_cfg_in_flight_locked(my_gen);
 			pthread_mutex_unlock(&mu);
 			return;
 		}
@@ -3007,8 +3008,7 @@ struct AnisetteState {
 			    !load_cfg_bag_urls(guid_hex, auth_url, sap_cert_url, sap_setup_url, bag_reason)) {
 				pthread_mutex_lock(&mu);
 				cfg_last_outcome = bag_reason.empty() ? "bag_fail" : bag_reason;
-				cfg_in_flight = false;
-				cfg_in_flight_dsid = 0ULL;
+				clear_cfg_in_flight_locked(my_gen);
 				pthread_mutex_unlock(&mu);
 				return;
 			}
@@ -3058,8 +3058,7 @@ struct AnisetteState {
 					pthread_mutex_lock(&mu);
 					cfg_pending_2fa.wipe();
 					cfg_last_outcome = obuf;
-					cfg_in_flight = false;
-					cfg_in_flight_dsid = 0ULL;
+					clear_cfg_in_flight_locked(my_gen);
 					pthread_mutex_unlock(&mu);
 					return;
 				}
@@ -3106,8 +3105,7 @@ struct AnisetteState {
 						pthread_mutex_lock(&mu);
 						cfg_pending_2fa.wipe();
 						cfg_last_outcome = obuf;
-						cfg_in_flight = false;
-						cfg_in_flight_dsid = 0ULL;
+						clear_cfg_in_flight_locked(my_gen);
 						pthread_mutex_unlock(&mu);
 						return;
 					}
@@ -3117,8 +3115,7 @@ struct AnisetteState {
 					pthread_mutex_lock(&mu);
 					cfg_pending_2fa.wipe();
 					cfg_last_outcome = "sap_exc";
-					cfg_in_flight = false;
-					cfg_in_flight_dsid = 0ULL;
+					clear_cfg_in_flight_locked(my_gen);
 					pthread_mutex_unlock(&mu);
 					return;
 				}
@@ -3174,8 +3171,7 @@ struct AnisetteState {
 				pthread_mutex_lock(&mu);
 				cfg_pending_2fa.wipe();
 				cfg_last_outcome = "xml_fail";
-				cfg_in_flight = false;
-				cfg_in_flight_dsid = 0ULL;
+				clear_cfg_in_flight_locked(my_gen);
 				pthread_mutex_unlock(&mu);
 				return;
 			}
@@ -3194,7 +3190,7 @@ struct AnisetteState {
 			NSString *finalURL = curURL;
 
 			const unsigned max_decoys = rw_cfg_auth_max_decoys(is_attempt1);
-			for (unsigned redir = 0u, decoy = 0u, hop = 0u; redir <= 4u && hop < 48u; hop++) {
+			for (unsigned redir = 0u, decoy = 0u, net_err = 0u, hop = 0u; redir <= 4u && hop < 48u; hop++) {
 				NSString *sigB64 = nil;
 				try {
 					auto sigBytes = sap->sign(apple_auth::ByteView(
@@ -3208,12 +3204,11 @@ struct AnisetteState {
 						ck.wipe();
 					}
 					jar.clear();
-					fprintf(stderr, "[redwood_anisetted] cfg_auth sap sign exception: %s\n", e.what());
+					rw_ani_diag_log("[redwood_anisetted] cfg_auth sap sign exception: %s\n", e.what());
 					pthread_mutex_lock(&mu);
 					cfg_pending_2fa.wipe();
 					cfg_last_outcome = "sap_sign_exc";
-					cfg_in_flight = false;
-					cfg_in_flight_dsid = 0ULL;
+					clear_cfg_in_flight_locked(my_gen);
 					pthread_mutex_unlock(&mu);
 					return;
 				}
@@ -3277,6 +3272,11 @@ struct AnisetteState {
 				if (decoy < max_decoys && rw_auth_configurator_is_shield_decoy(st, respInst.length > 0u, hasLoc)) {
 					decoy++;
 					usleep(rw_cfg_auth_decoy_sleep_us(decoy));
+					continue;
+				}
+				if (rw_cfg_auth_should_retry_net_error(st, net_err)) {
+					net_err++;
+					usleep(350000u);
 					continue;
 				}
 				if ((st == 301L || st == 302L || st == 307L || st == 308L) && hasLoc && redir < 4u) {
@@ -3395,8 +3395,7 @@ struct AnisetteState {
 						cfg_last_cred_fp = job->cred_fp;
 						cfg_last_cred_ms = rw_ani_monotonic_ms();
 						cfg_last_cred_ok = true;
-						cfg_in_flight = false;
-						cfg_in_flight_dsid = 0ULL;
+						clear_cfg_in_flight_locked(my_gen);
 						pthread_mutex_unlock(&mu);
 
 						rw_ani_diag_log("[redwood_anisetted] cfg_auth OK dsid=%llu persisted=%d host=%.48s cookies=[%.96s]\n",
@@ -3467,8 +3466,7 @@ struct AnisetteState {
 				cfg_last_cred_fp = is_attempt1 ? job->cred_fp : 0ULL;
 				cfg_last_cred_ms = rw_ani_monotonic_ms();
 				cfg_last_cred_ok = false;
-				cfg_in_flight = false;
-				cfg_in_flight_dsid = 0ULL;
+				clear_cfg_in_flight_locked(my_gen);
 				pthread_mutex_unlock(&mu);
 			}
 		}
@@ -3551,6 +3549,20 @@ struct AnisetteState {
 				return 200;
 			}
 		}
+		if (cfg_pending_2fa.active &&
+		    (now_ms - cfg_pending_2fa.created_ms) <= RW_ANI_CFG_2FA_PENDING_TTL_MS &&
+		    cfg_pending_2fa.apple_id == apple_id &&
+		    cfg_pending_2fa.password == password) {
+			if (dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint == 0ULL) {
+				cfg_pending_2fa.dsid_hint = dsid_hint;
+			}
+			cfg_last_outcome = "needs_2fa";
+			pthread_mutex_unlock(&mu);
+			mbedtls_platform_zeroize(password.data(), password.size());
+			mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
+			out_json = "{\"status\":\"needs_2fa\"}";
+			return 202;
+		}
 		if (cfg_last_cred_fp == fp) {
 			bool cached_ok = cfg_last_cred_ok && !cfg_sessions.empty();
 			int64_t dedup_ms = rw_cfg_auth_server_dedup_ms(cached_ok);
@@ -3566,6 +3578,7 @@ struct AnisetteState {
 		cfg_in_flight = true;
 		cfg_in_flight_dsid = dsid_hint;
 		cfg_in_flight_since_ms = now_ms;
+		uint64_t gen = ++cfg_job_gen;
 		pthread_mutex_unlock(&mu);
 
 		CfgAuthJob *job = new CfgAuthJob();
@@ -3574,6 +3587,7 @@ struct AnisetteState {
 		job->dsid_hint = dsid_hint;
 		job->storefront_hint = std::move(sf);
 		job->cred_fp = fp;
+		job->job_gen = gen;
 
 		dispatch_async(cfg_auth_queue(), ^{
 			this->run_cfg_auth_job(job);
@@ -3634,7 +3648,7 @@ struct AnisetteState {
 			out_json = "{\"status\":\"pending\"}";
 			return 202;
 		}
-		if (!cfg_pending_2fa.active || (now_ms - cfg_pending_2fa.created_ms) > 180000LL ||
+		if (!cfg_pending_2fa.active || (now_ms - cfg_pending_2fa.created_ms) > RW_ANI_CFG_2FA_PENDING_TTL_MS ||
 		    (dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != dsid_hint)) {
 			cfg_pending_2fa.wipe();
 			pthread_mutex_unlock(&mu);
@@ -3656,6 +3670,7 @@ struct AnisetteState {
 		cfg_in_flight = true;
 		cfg_in_flight_dsid = job->dsid_hint;
 		cfg_in_flight_since_ms = now_ms;
+		job->job_gen = ++cfg_job_gen;
 		cfg_last_outcome = "pending_2fa";
 		pthread_mutex_unlock(&mu);
 		mbedtls_platform_zeroize(code6, sizeof(code6));
@@ -3697,7 +3712,7 @@ struct AnisetteState {
 		CfgWipeStr wipe_aid{aid}, wipe_pw{pw};
 		int64_t now_ms = rw_ani_monotonic_ms();
 		pthread_mutex_lock(&mu);
-		if (!cfg_pending_2fa.active || (now_ms - cfg_pending_2fa.created_ms) > 180000LL ||
+		if (!cfg_pending_2fa.active || (now_ms - cfg_pending_2fa.created_ms) > RW_ANI_CFG_2FA_PENDING_TTL_MS ||
 		    (dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != dsid_hint)) {
 			pthread_mutex_unlock(&mu);
 			out_json = "{\"error\":\"no_pending_2fa\"}";
@@ -3750,7 +3765,7 @@ struct AnisetteState {
 		CfgWipeStr wipe_aid{aid}, wipe_pw{pw};
 		int64_t now_ms = rw_ani_monotonic_ms();
 		pthread_mutex_lock(&mu);
-		if (!cfg_pending_2fa.active || (now_ms - cfg_pending_2fa.created_ms) > 180000LL ||
+		if (!cfg_pending_2fa.active || (now_ms - cfg_pending_2fa.created_ms) > RW_ANI_CFG_2FA_PENDING_TTL_MS ||
 		    (dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != 0ULL && cfg_pending_2fa.dsid_hint != dsid_hint)) {
 			pthread_mutex_unlock(&mu);
 			out_json = "{\"error\":\"no_pending_2fa\"}";
@@ -3922,6 +3937,8 @@ struct AnisetteState {
 		cfg_last_outcome = "erased";
 		(void)save_cfg_sessions_locked();
 		pthread_mutex_unlock(&mu);
+		rw_ani_diag_log("[redwood_anisetted] cfg_session erased dsid_hint=%llu\n",
+		    (unsigned long long)dsid_hint);
 	}
 
 	int get_cfg_session_json(uint64_t dsid_hint, std::string &out_json) {
@@ -3962,7 +3979,21 @@ struct AnisetteState {
 				return 500;
 			}
 		}
+		if (cfg_pending_2fa.active &&
+		    (now_ms - cfg_pending_2fa.created_ms) > RW_ANI_CFG_2FA_PENDING_TTL_MS) {
+			cfg_pending_2fa.wipe();
+			if (cfg_last_outcome == "needs_2fa") {
+				cfg_last_outcome = "needs_2fa_expired";
+			}
+		}
 		std::string reason_copy = cfg_last_outcome.empty() ? "none" : cfg_last_outcome;
+		if (reason_copy == "needs_2fa") {
+			bool dsid_matches = (dsid_hint == 0ULL || cfg_pending_2fa.dsid_hint == 0ULL ||
+			    cfg_pending_2fa.dsid_hint == dsid_hint);
+			if (!cfg_pending_2fa.active || !dsid_matches) {
+				reason_copy = "needs_2fa_expired";
+			}
+		}
 		bool pending = (cfg_in_flight && (now_ms - cfg_in_flight_since_ms) < RW_ANI_CFG_IN_FLIGHT_MAX_MS &&
 		    (dsid_hint == 0ULL || cfg_in_flight_dsid == 0ULL || cfg_in_flight_dsid == dsid_hint));
 		pthread_mutex_unlock(&mu);
