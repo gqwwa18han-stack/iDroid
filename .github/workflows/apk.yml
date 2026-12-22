@@ -34,6 +34,16 @@ on:
   pull_request:
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
+    inputs:
+      ios_runner:
+        description: "iOS guest build runner (xcode-27 default; idroid-local-x64 uses local self-hosted macOS x64 runner)"
+        type: choice
+        default: xcode-27
+        options:
+          - xcode-27
+          - macos-26
+          - macos-26-intel
+          - idroid-local-x64
 
 # A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
 # the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
@@ -53,6 +63,7 @@ env:
   RVG_COMMITTED_METALLIBS: 1
   NDK_VERSION: 29.0.14206865
   XCODE_VERSION: "27.2"
+  LOCAL_RUNNER_TOOLCHAIN_TAG: "xcode26.3-17C529-ios26.2-mac26.2"
 
 jobs:
   ios-kept:
@@ -61,8 +72,49 @@ jobs:
     outputs:
       key: ${{ steps.key.outputs.key }}
       hit: ${{ steps.kept.outputs.cache-hit }}
+      runner_tag: ${{ steps.runner.outputs.runner_tag }}
+      runs_on: ${{ steps.runner.outputs.runs_on }}
     steps:
       - uses: actions/checkout@v7
+      - id: runner
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RUNNER: ${{ inputs.ios_runner }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_RUNNER" ]; then
+            RUNNER_TAG="$INPUT_RUNNER"
+          else
+            RUNNER_TAG="xcode-27"
+          fi
+          case "$RUNNER_TAG" in
+            xcode-27|macos-26|macos-26-intel)
+              RUNS_ON="[\"$RUNNER_TAG\"]"
+              CACHE_NS="${RUNNER_TAG}-xcode-${XCODE_VERSION}"
+              [ "$RUNNER_TAG" = "xcode-27" ] || CACHE_NS="${RUNNER_TAG}"
+              ;;
+            idroid-local-x64)
+              if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+                echo "::error::idroid-local-x64 is restricted to manual workflow_dispatch runs"
+                exit 1
+              fi
+              if [ "$ACTOR" != "$OWNER" ]; then
+                echo "::error::idroid-local-x64 is restricted to repository owner ($OWNER), got $ACTOR"
+                exit 1
+              fi
+              RUNS_ON='["self-hosted","macOS","X64","idroid-local-x64"]'
+              CACHE_NS="idroid-local-x64-${LOCAL_RUNNER_TOOLCHAIN_TAG}"
+              ;;
+            *)
+              echo "::error::Unsupported ios_runner: $RUNNER_TAG"
+              exit 1
+              ;;
+          esac
+          echo "runner_tag=$RUNNER_TAG" >> "$GITHUB_OUTPUT"
+          echo "runs_on=$RUNS_ON" >> "$GITHUB_OUTPUT"
+          echo "cache_ns=$CACHE_NS" >> "$GITHUB_OUTPUT"
       # git's own list of those files (path, mode, content), so that a renamed source is another
       # key as a changed one is. Not scripts/gpu-sources.sh: a change to it changes no source.
       - id: key
@@ -73,7 +125,7 @@ jobs:
             scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle .github/workflows/apk.yml)
           [ -n "$INPUTS" ]
-          echo "key=ios-macos26-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "key=ios-${{ steps.runner.outputs.cache_ns }}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
@@ -83,22 +135,37 @@ jobs:
 
   ios:
     needs: ios-kept
-    if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: macos-26
+    if: >-
+      needs.ios-kept.outputs.hit != 'true'
+      && (needs.ios-kept.outputs.runner_tag != 'idroid-local-x64'
+        || (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner))
+    runs-on: ${{ fromJSON(needs.ios-kept.outputs.runs_on) }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Xcode
+        id: xcode
+        env:
+          RUNNER_TAG: ${{ needs.ios-kept.outputs.runner_tag }}
         run: |
+          set -euo pipefail
           if [ -d "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" ]; then
             DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+            DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
           else
             DEVELOPER_DIR=$(ls -d /Applications/Xcode_*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)
             [ -n "$DEVELOPER_DIR" ] || DEVELOPER_DIR=$(xcode-select -p)
           fi
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcodebuild -version
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
+          XCODE_VER=$(DEVELOPER_DIR="$DEVELOPER_DIR" xcodebuild -version | awk '/^Xcode /{print $2}')
+          XCODE_BUILD=$(DEVELOPER_DIR="$DEVELOPER_DIR" xcodebuild -version | awk '/^Build version /{print $3}')
+          IOS_SDK_VER=$(DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version)
+          MAC_SDK_VER=$(DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk macosx --show-sdk-version)
+          CACHE_TAG="${RUNNER_TAG}-xcode${XCODE_VER}-${XCODE_BUILD}-ios${IOS_SDK_VER}-mac${MAC_SDK_VER}"
+          echo "cache_tag=$CACHE_TAG" >> "$GITHUB_OUTPUT"
+          echo "Using $DEVELOPER_DIR | Xcode $XCODE_VER ($XCODE_BUILD) | iOS SDK $IOS_SDK_VER | macOS SDK $MAC_SDK_VER"
+          echo "Cache tag: $CACHE_TAG"
 
       # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
       # themselves as well, so that a change to guest/ does not build them again.
@@ -109,7 +176,7 @@ jobs:
             build/gpu/bundle/reims-graphics.bundle
             build/gpu/bundle-watch/reims-graphics.bundle
             build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-macos26-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+          key: bundle-${{ steps.xcode.outputs.cache_tag }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
 
       # Cache non-store iOS guest daemons separately so guest/store/ edits only rebuild guest-store.
       - uses: actions/cache@v6
@@ -124,7 +191,7 @@ jobs:
             build/guest-installer
             build/guest-dns
             build/guest-location
-          key: guest-base-macos26-${{ hashFiles('guest/airplay/**', 'guest/audio/**', 'guest/camera/**', 'guest/carplay/**', 'guest/clipboard/**', 'guest/dns/**', 'guest/gamepad/**', 'guest/installer/**', 'guest/location/**', 'guest/maps/**', 'guest/panel/**', 'guest/share/**', 'site/idroid-logo.svg', 'scripts/build-camera.sh', 'scripts/build-airplay.sh', 'scripts/build-audio.sh', 'scripts/build-gamepad.sh', 'scripts/build-installer.sh', 'scripts/build-dns.sh', 'scripts/build-location.sh') }}
+          key: guest-base-${{ steps.xcode.outputs.cache_tag }}-${{ hashFiles('guest/airplay/**', 'guest/audio/**', 'guest/camera/**', 'guest/carplay/**', 'guest/clipboard/**', 'guest/dns/**', 'guest/gamepad/**', 'guest/installer/**', 'guest/location/**', 'guest/maps/**', 'guest/panel/**', 'guest/share/**', 'site/idroid-logo.svg', 'scripts/build-camera.sh', 'scripts/build-airplay.sh', 'scripts/build-audio.sh', 'scripts/build-gamepad.sh', 'scripts/build-installer.sh', 'scripts/build-dns.sh', 'scripts/build-location.sh') }}
 
       - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and location daemon
         if: steps.guest-base.outputs.cache-hit != 'true'
