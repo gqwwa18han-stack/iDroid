@@ -18484,11 +18484,20 @@ rw_daap_note_response_status(NSURL *url, NSURLRequest *req, long http_st, long a
 		pthread_mutex_lock(&g_daap_auth_mu);
 		g_daap_last_401_xtok_h = xtok_h;
 		g_daap_last_401_ms = nowMs;
-		g_daap_use_cfg_until_ms = nowMs + 60000LL;
+		uint32_t cfg_h = (g_daap_cfg_tok.length > 0u && g_daap_cfg_tok.UTF8String != NULL)
+		    ? rw_diag_fnv24(g_daap_cfg_tok.UTF8String, strlen(g_daap_cfg_tok.UTF8String)) : 0u;
+		bool cfg_also_failed = (cfg_h != 0u && xtok_h == cfg_h);
+		if (cfg_also_failed) {
+			/* Do not pin cfg_tok forever if Apple already rejected cfg_tok on DAAP. */
+			g_daap_use_cfg_until_ms = 0LL;
+		} else {
+			g_daap_use_cfg_until_ms = nowMs + 60000LL;
+		}
 		pthread_mutex_unlock(&g_daap_auth_mu);
 		if (__atomic_fetch_add(&g_daap_401_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
-			rw_log("redwood_store[appstored]: MZPurchaseDaap 401 noted %.64s xtok_h=%06x -> arm cfg_session fallback (60s)\n",
-			    url.path.UTF8String, xtok_h);
+			rw_log("redwood_store[appstored]: MZPurchaseDaap 401 noted %.64s xtok_h=%06x -> %s\n",
+			    url.path.UTF8String, xtok_h,
+			    cfg_also_failed ? "cfg_tok also 401, disarm fallback" : "arm cfg_session fallback (60s)");
 		}
 	} else if (http_st == 200L && xtok_h != 0u) {
 		pthread_mutex_lock(&g_daap_auth_mu);
@@ -18594,10 +18603,11 @@ rw_enrich_mzpurchase_daap_request(id req)
 	    rw_dd_header_value_safe(chosenTok.UTF8String, 4096u));
 	bool replace_xtok = (safe_xtok &&
 	    rw_daap_should_replace_xtoken_ex(has_xtok, xtok_just_401, same_tok, chosenSrc));
-	bool apply_cfg_ck = (replace_xtok && use_cfg && cfgCookie.length > 0u &&
+	bool pair_cfg_ctx = (use_cfg && (replace_xtok || same_tok));
+	bool apply_cfg_ck = (pair_cfg_ctx && cfgCookie.length > 0u &&
 	    rw_dd_header_value_safe(cfgCookie.UTF8String, 65536u));
-	bool apply_cfg_guid = (replace_xtok && use_cfg && cfgGuid.length > 0u &&
-	    rw_dd_header_value_safe(cfgGuid.UTF8String, 64u) && (!has_guid || xtok_just_401));
+	bool apply_cfg_guid = (pair_cfg_ctx && cfgGuid.length > 0u &&
+	    rw_dd_header_value_safe(cfgGuid.UTF8String, 64u) && (!has_guid || xtok_just_401 || same_tok));
 
 	NSString *injectAmd = nil;
 	NSString *injectAmdm = nil;
