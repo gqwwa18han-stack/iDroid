@@ -20393,7 +20393,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 
 	/* Poll RAM-only Configurator cs=0 session from redwood_anisetted if available/in-flight */
 	if (!cfgSessionPolled) {
-		cfgSessionHttp = rw_poll_cfg_session(dsid, 120, &cfgSessionReason,
+		cfgSessionHttp = rw_poll_cfg_session(dsid, 200, &cfgSessionReason,
 		    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
 	}
 	rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
@@ -20450,7 +20450,7 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 				rw_log("redwood_store[appstored]: NativeBuyFallback cfg_2fa_submit dsid=%llu http=%ld\n",
 				    (unsigned long long)dsid, st2fa);
 				if (st2fa == 202L || st2fa == 200L) {
-					cfgSessionHttp = rw_poll_cfg_session(dsid, 200, &cfgSessionReason,
+					cfgSessionHttp = rw_poll_cfg_session(dsid, 300, &cfgSessionReason,
 					    &cfgCs0Tok, &cfgCs0Cookie, &cfgCs0Guid, &cfgCs0BuyURL, &cfgCs0Sf);
 					rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session_after_2fa dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
 					    (unsigned long long)dsid, cfgSessionHttp, cfgSessionReason.UTF8String ?: "none",
@@ -25944,6 +25944,15 @@ static rw_media_http_resp_init_cf_fn_t orig_media_http_resp_init_cf = NULL;
 static void
 rw_media_log_http_resp(NSURL *url, NSInteger statusCode, NSDictionary *hdrs)
 {
+	if (statusCode == 401 && [url isKindOfClass:[NSURL class]] &&
+	    url.host != nil && url.host.UTF8String != NULL &&
+	    url.path != nil && url.path.UTF8String != NULL &&
+	    rw_is_mzpurchase_daap_url(url.host.UTF8String, url.path.UTF8String)) {
+		pthread_mutex_lock(&g_media_acct_mu);
+		g_media_cached_at_ms = 0LL;
+		g_media_cached_ttl_ms = 0LL;
+		pthread_mutex_unlock(&g_media_acct_mu);
+	}
 	if (t_in_media_http_diag != 0 ||
 	    __atomic_load_n(&g_media_http_resp_cnt, __ATOMIC_RELAXED) >= 64u ||
 	    ![url isKindOfClass:[NSURL class]]) {

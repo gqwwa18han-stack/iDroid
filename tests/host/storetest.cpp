@@ -982,6 +982,14 @@ static void test_cfg_session_restore_ttl() {
         "cfg_auth server dedup is 60s after success");
   check(rw_cfg_auth_server_dedup_ms(false) == 2000LL,
         "cfg_auth server dedup is 2s after failure");
+  check(rw_cfg_auth_max_decoys(true) == 20u,
+        "cfg_auth attempt 1 retries up to 20 shield decoys");
+  check(rw_cfg_auth_max_decoys(false) == 28u,
+        "cfg_auth attempt 2 (after 2FA) retries up to 28 shield decoys");
+  check(rw_cfg_auth_decoy_sleep_us(1u) == 200000u &&
+            rw_cfg_auth_decoy_sleep_us(5u) == 350000u &&
+            rw_cfg_auth_decoy_sleep_us(15u) == 500000u,
+        "cfg_auth decoy backoff stays bounded across retry tiers");
 
   check(rw_daap_should_use_cfg_session(false, false, false, true, false),
         "MZPurchaseDaap uses cfg_session when missing token and no sec_tok");

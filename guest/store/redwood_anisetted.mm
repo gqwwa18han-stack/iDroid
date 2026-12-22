@@ -3193,7 +3193,8 @@ struct AnisetteState {
 			long finalStatus = 0L;
 			NSString *finalURL = curURL;
 
-			for (unsigned redir = 0u, decoy = 0u, hop = 0u; redir <= 4u && hop < 16u; hop++) {
+			const unsigned max_decoys = rw_cfg_auth_max_decoys(is_attempt1);
+			for (unsigned redir = 0u, decoy = 0u, hop = 0u; redir <= 4u && hop < 48u; hop++) {
 				NSString *sigB64 = nil;
 				try {
 					auto sigBytes = sap->sign(apple_auth::ByteView(
@@ -3264,8 +3265,8 @@ struct AnisetteState {
 				        st, respInst.length > 0u, hasLoc, hopSetSfValid)) {
 					reqSf = [hopSetSf copy];
 				}
-				rw_ani_diag_log("[redwood_anisetted] cfg_hop att=%d hop=%u decoy=%u host=%.48s path=%.48s sf=%.16s set_sf=%.16s http=%ld ri=%d loc_host=%.48s ck_sent=[%.96s] jar=%zu blen=%lu len=%lu\n",
-				    is_attempt1 ? 1 : 2, hop, decoy,
+				rw_ani_diag_log("[redwood_anisetted] cfg_hop att=%d hop=%u decoy=%u/%u host=%.48s path=%.48s sf=%.16s set_sf=%.16s http=%ld ri=%d loc_host=%.48s ck_sent=[%.96s] jar=%zu blen=%lu len=%lu\n",
+				    is_attempt1 ? 1 : 2, hop, decoy, max_decoys,
 				    curNSURL.host.UTF8String ?: "none", curNSURL.path.UTF8String ?: "/",
 				    hopSf.UTF8String ?: "none",
 				    hopSetSfValid ? hopSetSf.UTF8String : "none",
@@ -3273,9 +3274,9 @@ struct AnisetteState {
 				    locU.host.UTF8String ?: "none",
 				    sentCkNames.empty() ? "none" : sentCkNames.c_str(),
 				    jar.size(), (unsigned long)xmlMut.length, (unsigned long)resp.length);
-				if (decoy < 8u && rw_auth_configurator_is_shield_decoy(st, respInst.length > 0u, hasLoc)) {
+				if (decoy < max_decoys && rw_auth_configurator_is_shield_decoy(st, respInst.length > 0u, hasLoc)) {
 					decoy++;
-					usleep((useconds_t)((decoy <= 2u) ? 300000 : ((decoy <= 5u) ? 500000 : 750000)));
+					usleep(rw_cfg_auth_decoy_sleep_us(decoy));
 					continue;
 				}
 				if ((st == 301L || st == 302L || st == 307L || st == 308L) && hasLoc && redir < 4u) {
@@ -3287,6 +3288,9 @@ struct AnisetteState {
 							curURL = [NSString stringWithUTF8String:norm];
 						} else {
 							curURL = locU.absoluteString;
+						}
+						if (respInst.length > 0u) {
+							decoy = 0u;
 						}
 						redir++;
 						continue;

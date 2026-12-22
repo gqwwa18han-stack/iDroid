@@ -1622,6 +1622,24 @@ rw_cfg_auth_server_dedup_ms(bool last_ok)
 	return last_ok ? 60000LL : 2000LL;
 }
 
+static inline unsigned
+rw_cfg_auth_max_decoys(bool is_attempt1)
+{
+	return is_attempt1 ? 20u : 28u;
+}
+
+static inline unsigned int
+rw_cfg_auth_decoy_sleep_us(unsigned decoy_count)
+{
+	if (decoy_count <= 3u) {
+		return 200000u;
+	}
+	if (decoy_count <= 10u) {
+		return 350000u;
+	}
+	return 500000u;
+}
+
 static inline bool
 rw_daap_should_use_cfg_session(
     bool has_xtok,
