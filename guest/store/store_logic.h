@@ -1604,21 +1604,71 @@ rw_cfg_auth_should_adopt_set_storefront(
 	       http_st == 307L || http_st == 308L;
 }
 
+static inline int64_t
+rw_cfg_auth_client_dedup_ms(long last_http)
+{
+	if (last_http == 200L) {
+		return 60000LL;
+	}
+	if (last_http == 202L) {
+		return 15000LL;
+	}
+	return 5000LL;
+}
+
+static inline int64_t
+rw_cfg_auth_server_dedup_ms(bool last_ok)
+{
+	return last_ok ? 60000LL : 2000LL;
+}
+
+static inline bool
+rw_daap_should_use_cfg_session(
+    bool has_xtok,
+    bool xtok_just_401,
+    bool prefer_cfg,
+    bool has_cfg_tok,
+    bool has_sec_tok)
+{
+	if (!has_cfg_tok) {
+		return false;
+	}
+	if (prefer_cfg) {
+		return true;
+	}
+	if (has_xtok && !xtok_just_401) {
+		return false;
+	}
+	return xtok_just_401 || !has_sec_tok;
+}
+
+static inline bool
+rw_daap_should_replace_xtoken_ex(
+    bool has_xtok,
+    bool xtok_just_401,
+    bool same_tok,
+    const char *sec_src)
+{
+	if (sec_src == NULL || sec_src[0] == '\0') {
+		return false;
+	}
+	/* Never inject a one-shot payment-sheet PET into MZPurchaseDaap sync requests. */
+	if (strcmp(sec_src, "ps_pet") == 0) {
+		return false;
+	}
+	if (has_xtok) {
+		return xtok_just_401 && !same_tok;
+	}
+	return true;
+}
+
 static inline bool
 rw_daap_should_replace_xtoken(
     bool has_xtok,
     bool same_tok,
     const char *sec_src)
 {
-	(void)same_tok;
-	if (has_xtok) {
-		return false;
-	}
-	if (sec_src == NULL || sec_src[0] == '\0') {
-		return false;
-	}
-	/* Never inject a one-shot payment-sheet PET into MZPurchaseDaap sync requests. */
-	return strcmp(sec_src, "ps_pet") != 0;
+	return rw_daap_should_replace_xtoken_ex(has_xtok, false, same_tok, sec_src);
 }
 
 static inline bool

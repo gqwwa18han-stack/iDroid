@@ -972,6 +972,34 @@ static void test_cfg_session_restore_ttl() {
   check(!rw_daap_should_replace_xtoken(false, false, "none"),
         "MZPurchaseDaap skips empty token source");
 
+  check(rw_cfg_auth_client_dedup_ms(200L) == 60000LL,
+        "cfg_auth client dedup is 60s after 200 cached/ok");
+  check(rw_cfg_auth_client_dedup_ms(202L) == 15000LL,
+        "cfg_auth client dedup is 15s after 202 pending");
+  check(rw_cfg_auth_client_dedup_ms(409L) == 5000LL,
+        "cfg_auth client dedup is 5s after non-200/202");
+  check(rw_cfg_auth_server_dedup_ms(true) == 60000LL,
+        "cfg_auth server dedup is 60s after success");
+  check(rw_cfg_auth_server_dedup_ms(false) == 2000LL,
+        "cfg_auth server dedup is 2s after failure");
+
+  check(rw_daap_should_use_cfg_session(false, false, false, true, false),
+        "MZPurchaseDaap uses cfg_session when missing token and no sec_tok");
+  check(!rw_daap_should_use_cfg_session(false, false, false, true, true),
+        "MZPurchaseDaap keeps sec_tok on first try when not in cfg fallback mode");
+  check(rw_daap_should_use_cfg_session(true, true, false, true, true),
+        "MZPurchaseDaap switches to cfg_session after X-Token 401");
+  check(rw_daap_should_use_cfg_session(false, false, true, true, true),
+        "MZPurchaseDaap prefers cfg_session while fallback window is active");
+  check(!rw_daap_should_use_cfg_session(true, true, true, false, true),
+        "MZPurchaseDaap skips cfg_session when no cfg token is available");
+  check(rw_daap_should_replace_xtoken_ex(true, true, false, "cfg_tok"),
+        "MZPurchaseDaap rotates X-Token to cfg_tok after 401");
+  check(!rw_daap_should_replace_xtoken_ex(true, true, true, "cfg_tok"),
+        "MZPurchaseDaap does not replace X-Token with the same failing token");
+  check(!rw_daap_should_replace_xtoken_ex(true, true, false, "ps_pet"),
+        "MZPurchaseDaap never rotates to one-shot ps_pet even after 401");
+
   char dd_url[256] = "";
   check(rw_dd_build_ent_download_url("001122aabbcc", dd_url, sizeof(dd_url)) &&
             strcmp(dd_url, "https://downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download?guid=001122aabbcc") == 0,

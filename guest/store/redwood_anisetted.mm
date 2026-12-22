@@ -3547,13 +3547,16 @@ struct AnisetteState {
 				return 200;
 			}
 		}
-		if (cfg_last_cred_fp == fp && (now_ms - cfg_last_cred_ms) < 2000LL) {
-			bool cached_ok = cfg_last_cred_ok;
-			pthread_mutex_unlock(&mu);
-			mbedtls_platform_zeroize(password.data(), password.size());
-			mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
-			out_json = cached_ok ? "{\"status\":\"cached\"}" : "{\"status\":\"recent_fail\"}";
-			return cached_ok ? 200 : 409;
+		if (cfg_last_cred_fp == fp) {
+			bool cached_ok = cfg_last_cred_ok && !cfg_sessions.empty();
+			int64_t dedup_ms = rw_cfg_auth_server_dedup_ms(cached_ok);
+			if ((now_ms - cfg_last_cred_ms) < dedup_ms) {
+				pthread_mutex_unlock(&mu);
+				mbedtls_platform_zeroize(password.data(), password.size());
+				mbedtls_platform_zeroize(apple_id.data(), apple_id.size());
+				out_json = cached_ok ? "{\"status\":\"cached\"}" : "{\"status\":\"recent_fail\"}";
+				return cached_ok ? 200 : 409;
+			}
 		}
 		cfg_pending_2fa.wipe();
 		cfg_in_flight = true;

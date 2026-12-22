@@ -7953,6 +7953,8 @@ rw_cfg_fnv64_pair(const char *a, const char *b)
 static pthread_mutex_t g_cfg_sub_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_cfg_sub_last_fp = 0ULL;
 static int64_t g_cfg_sub_last_ms = 0LL;
+static long g_cfg_sub_last_http = 0L;
+static bool g_cfg_sub_in_flight = false;
 
 static NSString *
 rw_cfg_resolve_apple_id(id objOrNil, uint64_t *dsidInOut)
@@ -8059,12 +8061,16 @@ rw_cfg_auth_submit_ram_cred(
 	uint64_t fp = rw_cfg_fnv64_pair(aidC, pwC);
 	int64_t nowMs = rw_monotonic_ms();
 	pthread_mutex_lock(&g_cfg_sub_mu);
-	if (g_cfg_sub_last_fp == fp && (nowMs - g_cfg_sub_last_ms) < 3000LL) {
+	if (g_cfg_sub_last_fp == fp &&
+	    (g_cfg_sub_in_flight ||
+	     (nowMs - g_cfg_sub_last_ms) < rw_cfg_auth_client_dedup_ms(g_cfg_sub_last_http))) {
 		pthread_mutex_unlock(&g_cfg_sub_mu);
 		return;
 	}
 	g_cfg_sub_last_fp = fp;
 	g_cfg_sub_last_ms = nowMs;
+	g_cfg_sub_last_http = 202L;
+	g_cfg_sub_in_flight = true;
 	pthread_mutex_unlock(&g_cfg_sub_mu);
 
 	bool hasValidHint = (storefrontHint.length > 0u &&
@@ -8091,6 +8097,12 @@ rw_cfg_auth_submit_ram_cred(
 		}
 	}
 	if (jsonMut == nil || jsonMut.length == 0u) {
+		pthread_mutex_lock(&g_cfg_sub_mu);
+		if (g_cfg_sub_last_fp == fp) {
+			g_cfg_sub_last_http = 0L;
+			g_cfg_sub_in_flight = false;
+		}
+		pthread_mutex_unlock(&g_cfg_sub_mu);
 		return;
 	}
 	const char *tagCopy = (srcTag != NULL) ? srcTag : "unknown";
@@ -8098,6 +8110,13 @@ rw_cfg_auth_submit_ram_cred(
 		long st = 0L;
 		(void)rw_anisette_loopback_req(@"POST", @"/store/cfg_auth", @"application/json", jsonMut, &st);
 		rw_mem_zeroize(jsonMut.mutableBytes, (size_t)jsonMut.length);
+		pthread_mutex_lock(&g_cfg_sub_mu);
+		if (g_cfg_sub_last_fp == fp) {
+			g_cfg_sub_last_http = st;
+			g_cfg_sub_last_ms = rw_monotonic_ms();
+			g_cfg_sub_in_flight = false;
+		}
+		pthread_mutex_unlock(&g_cfg_sub_mu);
 		rw_log("redwood_store[%s]: cfg_auth submit src=%s dsid=%llu http=%ld\n",
 		    g_proc, tagCopy, (unsigned long long)dsidHint, st);
 	});
@@ -8607,6 +8626,7 @@ rw_rewrite_accountsd_auth_request(id req)
 
 static void rw_dd_capture_request_headers(id req);
 static void rw_dd_capture_response_cookies(id result);
+static void rw_daap_note_response_status(NSURL *url, NSURLRequest *req, long http_st, long ams_http_st);
 
 typedef struct {
 	long ams_http;
@@ -9376,6 +9396,13 @@ rw_sess_create_exec_with_retry(
 		}
 		if (want_dd_cap && result != nil) {
 			rw_dd_capture_response_cookies(result);
+		}
+		if (g_is_appstored && reqURLCopy != nil) {
+			NSError *daapErr = [error isKindOfClass:[NSError class]] ? (NSError *)error : nil;
+			long daapAmsHttp = (daapErr != nil) ? rw_extract_ams_http_status(daapErr) : 0L;
+			rw_daap_note_response_status(reqURLCopy,
+			    [req isKindOfClass:[NSURLRequest class]] ? (NSURLRequest *)req : nil,
+			    http_st, daapAmsHttp);
 		}
 		if ((g_is_store_proc || g_is_itunescloudd || g_is_music) && rh != nil) {
 			for (id rk in rh) {
@@ -18385,6 +18412,94 @@ rw_dd_resolve_secure_token(id acct, NSString *buyXtok, NSString *anyXtok, const 
 	return nil;
 }
 
+static long rw_poll_cfg_session(uint64_t dsid, int max_polls, NSString **outReason, NSString **outTok,
+    NSString **outCookie, NSString **outGuid, NSString **outBuyURL, NSString **outSf);
+
+static pthread_mutex_t g_daap_auth_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_daap_cfg_dsid = 0ULL;
+static int64_t g_daap_cfg_at_ms = 0LL;
+static int64_t g_daap_cfg_ttl_ms = 0LL;
+static NSString *g_daap_cfg_tok = nil;
+static NSString *g_daap_cfg_cookie = nil;
+static NSString *g_daap_cfg_guid = nil;
+static uint32_t g_daap_last_401_xtok_h = 0u;
+static int64_t g_daap_last_401_ms = 0LL;
+static int64_t g_daap_use_cfg_until_ms = 0LL;
+static uint32_t g_daap_401_log_cnt = 0u;
+
+static void
+rw_daap_copy_cfg_session(uint64_t dsid, NSString **outTok, NSString **outCookie, NSString **outGuid)
+{
+	if (outTok != NULL) *outTok = nil;
+	if (outCookie != NULL) *outCookie = nil;
+	if (outGuid != NULL) *outGuid = nil;
+	if (dsid == 0ULL) {
+		return;
+	}
+	int64_t nowMs = rw_monotonic_ms();
+	pthread_mutex_lock(&g_daap_auth_mu);
+	if (g_daap_cfg_dsid == dsid && g_daap_cfg_at_ms > 0LL &&
+	    (nowMs - g_daap_cfg_at_ms) < g_daap_cfg_ttl_ms) {
+		if (outTok != NULL) *outTok = g_daap_cfg_tok;
+		if (outCookie != NULL) *outCookie = g_daap_cfg_cookie;
+		if (outGuid != NULL) *outGuid = g_daap_cfg_guid;
+		pthread_mutex_unlock(&g_daap_auth_mu);
+		return;
+	}
+	pthread_mutex_unlock(&g_daap_auth_mu);
+
+	NSString *reason = nil;
+	NSString *tok = nil;
+	NSString *ck = nil;
+	NSString *guid = nil;
+	long st = rw_poll_cfg_session(dsid, 1, &reason, &tok, &ck, &guid, NULL, NULL);
+	int64_t ttl = (st == 200L && tok.length > 0u) ? 60000LL : 15000LL;
+	pthread_mutex_lock(&g_daap_auth_mu);
+	g_daap_cfg_dsid = dsid;
+	g_daap_cfg_at_ms = nowMs;
+	g_daap_cfg_ttl_ms = ttl;
+	g_daap_cfg_tok = (st == 200L && tok.length > 0u) ? [tok copy] : nil;
+	g_daap_cfg_cookie = (st == 200L && ck.length > 0u) ? [ck copy] : nil;
+	g_daap_cfg_guid = (st == 200L && guid.length > 0u) ? [guid copy] : nil;
+	if (outTok != NULL) *outTok = g_daap_cfg_tok;
+	if (outCookie != NULL) *outCookie = g_daap_cfg_cookie;
+	if (outGuid != NULL) *outGuid = g_daap_cfg_guid;
+	pthread_mutex_unlock(&g_daap_auth_mu);
+}
+
+static void
+rw_daap_note_response_status(NSURL *url, NSURLRequest *req, long http_st, long ams_http_st)
+{
+	if (!g_is_appstored || url == nil || url.host == nil || url.host.UTF8String == NULL ||
+	    url.path == nil || url.path.UTF8String == NULL ||
+	    !rw_is_mzpurchase_daap_url(url.host.UTF8String, url.path.UTF8String)) {
+		return;
+	}
+	NSDictionary *hdrs = (req != nil) ? req.allHTTPHeaderFields : nil;
+	NSString *xtok = rw_auth_req_header_ci(hdrs, @"X-Token");
+	uint32_t xtok_h = (xtok.length > 0u && xtok.UTF8String != NULL)
+	    ? rw_diag_fnv24(xtok.UTF8String, strlen(xtok.UTF8String)) : 0u;
+	int64_t nowMs = rw_monotonic_ms();
+	if (http_st == 401L || ams_http_st == 401L) {
+		pthread_mutex_lock(&g_daap_auth_mu);
+		g_daap_last_401_xtok_h = xtok_h;
+		g_daap_last_401_ms = nowMs;
+		g_daap_use_cfg_until_ms = nowMs + 60000LL;
+		pthread_mutex_unlock(&g_daap_auth_mu);
+		if (__atomic_fetch_add(&g_daap_401_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+			rw_log("redwood_store[appstored]: MZPurchaseDaap 401 noted %.64s xtok_h=%06x -> arm cfg_session fallback (60s)\n",
+			    url.path.UTF8String, xtok_h);
+		}
+	} else if (http_st == 200L && xtok_h != 0u) {
+		pthread_mutex_lock(&g_daap_auth_mu);
+		if (g_daap_last_401_xtok_h == xtok_h) {
+			g_daap_last_401_xtok_h = 0u;
+			g_daap_last_401_ms = 0LL;
+		}
+		pthread_mutex_unlock(&g_daap_auth_mu);
+	}
+}
+
 static uint32_t g_daap_enrich_log_cnt = 0u;
 
 static id
@@ -18407,12 +18522,18 @@ rw_enrich_mzpurchase_daap_request(id req)
 		}
 		return req;
 	}
+	const char *noAmdEnv = getenv("RW_DAAP_NO_AMD");
+	bool skip_amd = (noAmdEnv != NULL && noAmdEnv[0] == '1' && noAmdEnv[1] == '\0');
+	const char *preferCfgEnv = getenv("RW_DAAP_PREFER_CFG");
+	bool env_prefer_cfg = (preferCfgEnv != NULL && preferCfgEnv[0] == '1' && preferCfgEnv[1] == '\0');
+
 	NSDictionary *hdrs = [(NSURLRequest *)req allHTTPHeaderFields];
 	NSString *origXtok = rw_auth_req_header_ci(hdrs, @"X-Token");
 	bool has_xtok = origXtok.length > 0u;
 	bool has_amd = (rw_auth_req_header_ci(hdrs, @"X-Apple-AMD").length > 0u &&
 	    rw_auth_req_header_ci(hdrs, @"X-Apple-AMD-M").length > 0u);
 	bool has_sf = rw_auth_req_header_ci(hdrs, @"X-Apple-Store-Front").length > 0u;
+	bool has_guid = rw_auth_req_header_ci(hdrs, @"X-Guid").length > 0u;
 
 	uint64_t dsid = 0ULL;
 	NSString *xdsidStr = rw_auth_req_header_ci(hdrs, @"X-DSID");
@@ -18428,24 +18549,59 @@ rw_enrich_mzpurchase_daap_request(id req)
 	cachedBuyXtok = g_dd_buy_xtoken;
 	cachedAnyXtok = g_dd_xtoken;
 	pthread_mutex_unlock(&g_dd_cache_mu);
-	const char *secSrc = "none";
-	NSString *secToken = nil;
-	if (!has_xtok) {
-		id acct = rw_dd_find_itunes_account(dsid);
-		secToken = rw_dd_resolve_secure_token(acct, cachedBuyXtok, cachedAnyXtok, &secSrc);
-	}
+
 	uint32_t orig_h = (has_xtok && origXtok.UTF8String != NULL)
 	    ? rw_diag_fnv24(origXtok.UTF8String, strlen(origXtok.UTF8String)) : 0u;
-	uint32_t sec_h = (secToken.length > 0u && secToken.UTF8String != NULL)
-	    ? rw_diag_fnv24(secToken.UTF8String, strlen(secToken.UTF8String)) : 0u;
-	bool same_tok = (has_xtok && secToken.length > 0u && [origXtok isEqualToString:secToken]);
-	bool safe_xtok = (secToken.length > 0u && secToken.UTF8String != NULL &&
+	int64_t nowMs = rw_monotonic_ms();
+	bool xtok_just_401 = false;
+	bool prefer_cfg = env_prefer_cfg;
+	pthread_mutex_lock(&g_daap_auth_mu);
+	if (has_xtok && orig_h != 0u && g_daap_last_401_xtok_h == orig_h &&
+	    (nowMs - g_daap_last_401_ms) < 60000LL) {
+		xtok_just_401 = true;
+	}
+	if (nowMs < g_daap_use_cfg_until_ms) {
+		prefer_cfg = true;
+	}
+	pthread_mutex_unlock(&g_daap_auth_mu);
+
+	const char *secSrc = "none";
+	NSString *secToken = nil;
+	NSString *cfgTok = nil;
+	NSString *cfgCookie = nil;
+	NSString *cfgGuid = nil;
+	if (!has_xtok || xtok_just_401 || prefer_cfg) {
+		id acct = rw_dd_find_itunes_account(dsid);
+		secToken = rw_dd_resolve_secure_token(acct, cachedBuyXtok, cachedAnyXtok, &secSrc);
+		if (prefer_cfg || xtok_just_401 || secToken.length == 0u) {
+			rw_daap_copy_cfg_session(dsid, &cfgTok, &cfgCookie, &cfgGuid);
+		}
+	}
+
+	bool has_cfg_tok = (cfgTok.length > 0u && cfgTok.UTF8String != NULL &&
+	    rw_dd_header_value_safe(cfgTok.UTF8String, 4096u));
+	bool has_sec_tok = (secToken.length > 0u && secToken.UTF8String != NULL &&
 	    rw_dd_header_value_safe(secToken.UTF8String, 4096u));
-	bool replace_xtok = (safe_xtok && rw_daap_should_replace_xtoken(has_xtok, same_tok, secSrc));
+	bool use_cfg = rw_daap_should_use_cfg_session(
+	    has_xtok, xtok_just_401, prefer_cfg, has_cfg_tok, has_sec_tok);
+	NSString *chosenTok = use_cfg ? cfgTok : secToken;
+	const char *chosenSrc = use_cfg ? "cfg_tok" : secSrc;
+
+	uint32_t sec_h = (chosenTok.length > 0u && chosenTok.UTF8String != NULL)
+	    ? rw_diag_fnv24(chosenTok.UTF8String, strlen(chosenTok.UTF8String)) : 0u;
+	bool same_tok = (has_xtok && chosenTok.length > 0u && [origXtok isEqualToString:chosenTok]);
+	bool safe_xtok = (chosenTok.length > 0u && chosenTok.UTF8String != NULL &&
+	    rw_dd_header_value_safe(chosenTok.UTF8String, 4096u));
+	bool replace_xtok = (safe_xtok &&
+	    rw_daap_should_replace_xtoken_ex(has_xtok, xtok_just_401, same_tok, chosenSrc));
+	bool apply_cfg_ck = (replace_xtok && use_cfg && cfgCookie.length > 0u &&
+	    rw_dd_header_value_safe(cfgCookie.UTF8String, 65536u));
+	bool apply_cfg_guid = (replace_xtok && use_cfg && cfgGuid.length > 0u &&
+	    rw_dd_header_value_safe(cfgGuid.UTF8String, 64u) && (!has_guid || xtok_just_401));
 
 	NSString *injectAmd = nil;
 	NSString *injectAmdm = nil;
-	if (!has_amd) {
+	if (!has_amd && !skip_amd) {
 		NSDictionary *amdHdrs = rw_fetch_store_amd_headers();
 		if ([amdHdrs isKindOfClass:[NSDictionary class]] && amdHdrs.count > 0u) {
 			NSString *amd = amdHdrs[@"X-Apple-AMD"];
@@ -18472,21 +18628,29 @@ rw_enrich_mzpurchase_daap_request(id req)
 
 	char xtokSrc[32];
 	if (replace_xtok) {
-		snprintf(xtokSrc, sizeof(xtokSrc), "set_%s", secSrc);
+		snprintf(xtokSrc, sizeof(xtokSrc), "set_%s", chosenSrc);
 	} else if (has_xtok) {
 		strlcpy(xtokSrc, "orig_kept", sizeof(xtokSrc));
 	} else {
 		strlcpy(xtokSrc, "none", sizeof(xtokSrc));
 	}
 
-	bool didMut = (replace_xtok || injectAmd != nil || injectAmdm != nil || injectSf != nil);
+	bool didMut = (replace_xtok || apply_cfg_ck || apply_cfg_guid ||
+	    injectAmd != nil || injectAmdm != nil || injectSf != nil);
 	NSMutableURLRequest *mreq = didMut ? [(NSURLRequest *)req mutableCopy] : nil;
 	int added_xtok = has_xtok ? 1 : 0;
 	int added_amd = has_amd ? 1 : 0;
 	if (mreq != nil) {
 		if (replace_xtok) {
-			rw_auth_req_set_header_ci(mreq, @"X-Token", secToken);
+			rw_auth_req_set_header_ci(mreq, @"X-Token", chosenTok);
 			added_xtok = 1;
+		}
+		if (apply_cfg_ck) {
+			mreq.HTTPShouldHandleCookies = NO;
+			rw_auth_req_set_header_ci(mreq, @"Cookie", cfgCookie);
+		}
+		if (apply_cfg_guid) {
+			rw_auth_req_set_header_ci(mreq, @"X-Guid", cfgGuid);
 		}
 		if (injectAmd != nil) {
 			rw_auth_req_set_header_ci(mreq, @"X-Apple-AMD", injectAmd);
@@ -18502,10 +18666,11 @@ rw_enrich_mzpurchase_daap_request(id req)
 			rw_auth_req_set_header_ci(mreq, @"X-Apple-Store-Front", injectSf);
 		}
 	}
-	if (__atomic_fetch_add(&g_daap_enrich_log_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
-		rw_log("redwood_store[appstored]: MZPurchaseDaap enrich %.64s mut=%d xtok=%d(%s) orig=%06x sec=%06x(%s) amd=%d sf_inj=%d\n",
-		    u.path.UTF8String, mreq != nil ? 1 : 0, added_xtok, xtokSrc, orig_h, sec_h, secSrc,
-		    added_amd, injectSf != nil ? 1 : 0);
+	if (__atomic_fetch_add(&g_daap_enrich_log_cnt, 1u, __ATOMIC_RELAXED) < 48u) {
+		rw_log("redwood_store[appstored]: MZPurchaseDaap enrich %.64s mut=%d xtok=%d(%s) orig=%06x sec=%06x(%s) cfg=%d ck_inj=%d g_inj=%d amd=%d sf_inj=%d f401=%d\n",
+		    u.path.UTF8String, mreq != nil ? 1 : 0, added_xtok, xtokSrc, orig_h, sec_h, chosenSrc,
+		    use_cfg ? 1 : 0, apply_cfg_ck ? 1 : 0, apply_cfg_guid ? 1 : 0,
+		    added_amd, injectSf != nil ? 1 : 0, xtok_just_401 ? 1 : 0);
 	}
 	return mreq != nil ? (id)mreq : req;
 }
