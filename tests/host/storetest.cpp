@@ -939,18 +939,38 @@ static void test_cfg_session_restore_ttl() {
   check(!rw_gsa_trusted_device_already_sent("", 401L, 409L),
         "trusted-device push not already sent when session status is 401");
 
-  check(strcmp(rw_cfg_auth_select_hop_storefront("143463-45,13", 0u), "143463-45,13") == 0,
+  check(strcmp(rw_cfg_auth_select_hop_storefront("143462-9,13", 0u), "143462-9,13") == 0,
         "hop storefront preserves caller storefront on initial attempts");
-  check(strcmp(rw_cfg_auth_select_hop_storefront("143463-45,13", 3u), "143463-45,13") == 0,
+  check(strcmp(rw_cfg_auth_select_hop_storefront("143462-9,13", 3u), "143462-9,13") == 0,
         "hop storefront preserves caller storefront up to 3 decoys");
-  check(strcmp(rw_cfg_auth_select_hop_storefront("143463-45,13", 4u), "143478-2,13") == 0,
-        "hop storefront falls back to Configurator default at 4 decoys");
-  check(strcmp(rw_cfg_auth_select_hop_storefront("143463-45,13", 8u), "143478-2,13") == 0,
-        "hop storefront keeps Configurator default on later decoys");
+  check(strcmp(rw_cfg_auth_select_hop_storefront("143462-9,13", 4u), "143462-9,13") == 0,
+        "hop storefront strictly preserves caller storefront at 4 decoys");
+  check(strcmp(rw_cfg_auth_select_hop_storefront("143462-9,13", 8u), "143462-9,13") == 0,
+        "hop storefront strictly preserves caller storefront on later decoys");
   check(strcmp(rw_cfg_auth_select_hop_storefront(nullptr, 0u), "143478-2,13") == 0,
         "hop storefront defaults to Configurator storefront when NULL");
   check(strcmp(rw_cfg_auth_select_hop_storefront("", 0u), "143478-2,13") == 0,
         "hop storefront defaults to Configurator storefront when empty");
+
+  check(rw_cfg_auth_should_adopt_set_storefront(302L, false, true, true),
+        "adopt X-Set-Apple-Store-Front on real 302 redirect");
+  check(rw_cfg_auth_should_adopt_set_storefront(200L, true, false, true),
+        "adopt X-Set-Apple-Store-Front on 200 OK");
+  check(!rw_cfg_auth_should_adopt_set_storefront(204L, false, false, true),
+        "do not adopt X-Set-Apple-Store-Front on 204 decoy");
+  check(!rw_cfg_auth_should_adopt_set_storefront(301L, false, true, true),
+        "do not adopt X-Set-Apple-Store-Front on 301 decoy without responding-instance");
+  check(!rw_cfg_auth_should_adopt_set_storefront(302L, false, true, false),
+        "do not adopt invalid X-Set-Apple-Store-Front");
+
+  check(!rw_daap_should_replace_xtoken(true, false, "sec_tok"),
+        "MZPurchaseDaap preserves existing X-Token");
+  check(!rw_daap_should_replace_xtoken(false, false, "ps_pet"),
+        "MZPurchaseDaap never injects one-shot ps_pet");
+  check(rw_daap_should_replace_xtoken(false, false, "sec_tok"),
+        "MZPurchaseDaap fills missing X-Token from sec_tok");
+  check(!rw_daap_should_replace_xtoken(false, false, "none"),
+        "MZPurchaseDaap skips empty token source");
 
   char dd_url[256] = "";
   check(rw_dd_build_ent_download_url("001122aabbcc", dd_url, sizeof(dd_url)) &&

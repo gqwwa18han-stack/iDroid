@@ -3224,6 +3224,8 @@ struct AnisetteState {
 					@"User-Agent": @RW_AUTH_NATIVE_CONFIGURATOR_UA_STR,
 					@"Content-Type": @"application/x-www-form-urlencoded; charset=utf-8",
 					@"X-Apple-Client-Application": @RW_AUTH_NATIVE_CONFIGURATOR_APP_STR,
+					@"Accept": @"*/*",
+					@"Accept-Encoding": @"gzip, deflate",
 					@"Accept-Language": @"en",
 					@"X-Apple-Store-Front": hopSf,
 					@"X-Apple-Tz": @"0",
@@ -3243,29 +3245,40 @@ struct AnisetteState {
 				rw_cfg_cookies_update(jar, rh, curNSURL);
 				NSString *respInst = nil;
 				NSString *loc = nil;
+				NSString *hopSetSf = nil;
 				for (id k in rh) {
 					if (![k isKindOfClass:[NSString class]]) continue;
 					if ([(NSString *)k caseInsensitiveCompare:@"x-responding-instance"] == NSOrderedSame) {
 						respInst = [rh[k] isKindOfClass:[NSString class]] ? (NSString *)rh[k] : nil;
 					} else if ([(NSString *)k caseInsensitiveCompare:@"Location"] == NSOrderedSame) {
 						loc = [rh[k] isKindOfClass:[NSString class]] ? (NSString *)rh[k] : nil;
+					} else if ([(NSString *)k caseInsensitiveCompare:@"x-set-apple-store-front"] == NSOrderedSame) {
+						hopSetSf = [rh[k] isKindOfClass:[NSString class]] ? (NSString *)rh[k] : nil;
 					}
 				}
 				bool hasLoc = (loc.length > 0u);
 				NSURL *locU = hasLoc ? [NSURL URLWithString:loc relativeToURL:curNSURL].absoluteURL : nil;
-				rw_ani_diag_log("[redwood_anisetted] cfg_hop att=%d hop=%u decoy=%u host=%.48s path=%.48s sf=%.16s http=%ld ri=%d loc_host=%.48s ck_sent=[%.96s] jar=%zu len=%lu\n",
+				bool hopSetSfValid = (hopSetSf.length > 0u && hopSetSf.UTF8String != NULL &&
+				    rw_storefront_is_valid(hopSetSf.UTF8String));
+				if (rw_cfg_auth_should_adopt_set_storefront(
+				        st, respInst.length > 0u, hasLoc, hopSetSfValid)) {
+					reqSf = [hopSetSf copy];
+				}
+				rw_ani_diag_log("[redwood_anisetted] cfg_hop att=%d hop=%u decoy=%u host=%.48s path=%.48s sf=%.16s set_sf=%.16s http=%ld ri=%d loc_host=%.48s ck_sent=[%.96s] jar=%zu blen=%lu len=%lu\n",
 				    is_attempt1 ? 1 : 2, hop, decoy,
 				    curNSURL.host.UTF8String ?: "none", curNSURL.path.UTF8String ?: "/",
-				    hopSf.UTF8String ?: "none", st, respInst.length > 0u ? 1 : 0,
+				    hopSf.UTF8String ?: "none",
+				    hopSetSfValid ? hopSetSf.UTF8String : "none",
+				    st, respInst.length > 0u ? 1 : 0,
 				    locU.host.UTF8String ?: "none",
 				    sentCkNames.empty() ? "none" : sentCkNames.c_str(),
-				    jar.size(), (unsigned long)resp.length);
+				    jar.size(), (unsigned long)xmlMut.length, (unsigned long)resp.length);
 				if (decoy < 8u && rw_auth_configurator_is_shield_decoy(st, respInst.length > 0u, hasLoc)) {
 					decoy++;
 					usleep((useconds_t)((decoy <= 2u) ? 300000 : ((decoy <= 5u) ? 500000 : 750000)));
 					continue;
 				}
-				if ((st == 302L || st == 307L) && hasLoc && redir < 4u) {
+				if ((st == 301L || st == 302L || st == 307L || st == 308L) && hasLoc && redir < 4u) {
 					if (locU.absoluteString.UTF8String != NULL &&
 					    rw_auth_configurator_redirect_allowed(locU.absoluteString.UTF8String)) {
 						char norm[1024];
@@ -3326,19 +3339,21 @@ struct AnisetteState {
 						NSURL *purNSURL = [NSURL URLWithString:purURL];
 						std::string rootNames;
 						NSMutableString *ckStr = [NSMutableString string];
-						for (const auto &ck : jar) {
-							if ((ck.domain == ".apple.com" || ck.domain == "apple.com") &&
-							    ck.path == "/" && (ck.expires == 0 || ck.expires > time(NULL))) {
-								if (ckStr.length > 0u) [ckStr appendString:@"; "];
-								[ckStr appendFormat:@"%s=%s", ck.name.c_str(), ck.value.c_str()];
-								if (!rootNames.empty()) rootNames.push_back(',');
-								rootNames += ck.name;
+						if (purNSURL != nil) {
+							NSString *fullCk = rw_cfg_cookie_header(jar, purNSURL, &rootNames);
+							if (fullCk.length > 0u) {
+								[ckStr setString:fullCk];
 							}
 						}
-						if (!ckStr.length && purNSURL != nil) {
-							NSString *fb = rw_cfg_cookie_header(jar, purNSURL, &rootNames);
-							if (fb.length > 0u) {
-								[ckStr setString:fb];
+						if (!ckStr.length) {
+							for (const auto &ck : jar) {
+								if ((ck.domain == ".apple.com" || ck.domain == "apple.com") &&
+								    ck.path == "/" && (ck.expires == 0 || ck.expires > time(NULL))) {
+									if (ckStr.length > 0u) [ckStr appendString:@"; "];
+									[ckStr appendFormat:@"%s=%s", ck.name.c_str(), ck.value.c_str()];
+									if (!rootNames.empty()) rootNames.push_back(',');
+									rootNames += ck.name;
+								}
 							}
 						}
 

@@ -1580,10 +1580,45 @@ rw_cfg_auth_select_hop_storefront(
     const char *req_sf,
     unsigned decoy_count)
 {
-	if (decoy_count >= 4u || req_sf == NULL || req_sf[0] == '\0') {
+	(void)decoy_count;
+	if (req_sf == NULL || req_sf[0] == '\0') {
 		return "143478-2,13";
 	}
 	return req_sf;
+}
+
+static inline bool
+rw_cfg_auth_should_adopt_set_storefront(
+    long http_st,
+    bool has_responding_instance,
+    bool has_location,
+    bool candidate_valid)
+{
+	if (!candidate_valid) {
+		return false;
+	}
+	if (rw_auth_configurator_is_shield_decoy(http_st, has_responding_instance, has_location)) {
+		return false;
+	}
+	return http_st == 200L || http_st == 301L || http_st == 302L ||
+	       http_st == 307L || http_st == 308L;
+}
+
+static inline bool
+rw_daap_should_replace_xtoken(
+    bool has_xtok,
+    bool same_tok,
+    const char *sec_src)
+{
+	(void)same_tok;
+	if (has_xtok) {
+		return false;
+	}
+	if (sec_src == NULL || sec_src[0] == '\0') {
+		return false;
+	}
+	/* Never inject a one-shot payment-sheet PET into MZPurchaseDaap sync requests. */
+	return strcmp(sec_src, "ps_pet") != 0;
 }
 
 static inline bool
