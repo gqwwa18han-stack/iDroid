@@ -812,16 +812,16 @@ static void test_utf8_sanitizer_clean_headers_and_cfg_cs0() {
   check(!rw_cfg_auth_should_submit_cred("user@example.com", "bad\npw", 0L, false),
         "control character rejected");
   {
-    char long_tok[201];
-    memset(long_tok, 'A', 200);
-    long_tok[200] = '\0';
+    char long_tok[514];
+    memset(long_tok, 'A', 513);
+    long_tok[513] = '\0';
     check(!rw_cfg_auth_should_submit_cred("user@example.com", long_tok, 0L, false),
-          "overlong token-like password rejected (>128 bytes)");
-    char valid_long_pw[129];
-    memset(valid_long_pw, 'p', 128);
-    valid_long_pw[128] = '\0';
+          "overlong credential rejected (>512 bytes)");
+    char valid_long_pw[496];
+    memset(valid_long_pw, 'p', 495);
+    valid_long_pw[495] = '\0';
     check(rw_cfg_auth_should_submit_cred("user@example.com", valid_long_pw, 0L, false),
-          "128-byte password still accepted");
+          "495-byte credential accepted for acd_native cfg_auth");
   }
 
   check(rw_cfg_auth_is_success(0L, true, true), "cfg auth success requires status=0 + dsid + token");

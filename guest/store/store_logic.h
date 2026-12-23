@@ -1274,7 +1274,7 @@ rw_cfg_auth_should_submit_cred(
 	}
 	size_t alen = strlen(apple_id);
 	size_t plen = strlen(password);
-	if (alen > 256u || plen > 128u) {
+	if (alen > 256u || plen > 512u) {
 		return false;
 	}
 	if (strncmp(password, "PET-", 4u) == 0) {
