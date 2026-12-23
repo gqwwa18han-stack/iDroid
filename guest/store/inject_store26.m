@@ -18463,6 +18463,8 @@ static NSString *g_daap_cfg_guid = nil;
 static uint32_t g_daap_last_401_xtok_h = 0u;
 static int64_t g_daap_last_401_ms = 0LL;
 static int64_t g_daap_use_cfg_until_ms = 0LL;
+static uint32_t g_daap_cfg_401_xtok_h = 0u;
+static int64_t g_daap_cfg_401_until_ms = 0LL;
 static uint32_t g_daap_401_log_cnt = 0u;
 
 static void
@@ -18525,8 +18527,14 @@ rw_daap_note_response_status(NSURL *url, NSURLRequest *req, long http_st, long a
 		uint32_t cfg_h = (g_daap_cfg_tok.length > 0u && g_daap_cfg_tok.UTF8String != NULL)
 		    ? rw_diag_fnv24(g_daap_cfg_tok.UTF8String, strlen(g_daap_cfg_tok.UTF8String)) : 0u;
 		bool cfg_also_failed = (cfg_h != 0u && xtok_h == cfg_h);
+		bool cfg_in_cooldown = (cfg_h != 0u && g_daap_cfg_401_xtok_h == cfg_h &&
+		    nowMs < g_daap_cfg_401_until_ms);
 		if (cfg_also_failed) {
-			/* Do not pin cfg_tok forever if Apple already rejected cfg_tok on DAAP. */
+			/* Do not pin or immediately re-arm the rejected cfg_tok on DAAP. */
+			g_daap_use_cfg_until_ms = 0LL;
+			g_daap_cfg_401_xtok_h = cfg_h;
+			g_daap_cfg_401_until_ms = nowMs + 300000LL;
+		} else if (cfg_in_cooldown) {
 			g_daap_use_cfg_until_ms = 0LL;
 		} else {
 			g_daap_use_cfg_until_ms = nowMs + 60000LL;
@@ -18535,7 +18543,8 @@ rw_daap_note_response_status(NSURL *url, NSURLRequest *req, long http_st, long a
 		if (__atomic_fetch_add(&g_daap_401_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
 			rw_log("redwood_store[appstored]: MZPurchaseDaap 401 noted %.64s xtok_h=%06x -> %s\n",
 			    url.path.UTF8String, xtok_h,
-			    cfg_also_failed ? "cfg_tok also 401, disarm fallback" : "arm cfg_session fallback (60s)");
+			    cfg_also_failed ? "cfg_tok also 401, disarm fallback (300s)" :
+			    (cfg_in_cooldown ? "cfg_tok in 401 cooldown, skip fallback" : "arm cfg_session fallback (60s)"));
 		}
 	} else if (http_st == 200L && xtok_h != 0u) {
 		pthread_mutex_lock(&g_daap_auth_mu);
@@ -18602,12 +18611,19 @@ rw_enrich_mzpurchase_daap_request(id req)
 	int64_t nowMs = rw_monotonic_ms();
 	bool xtok_just_401 = false;
 	bool prefer_cfg = env_prefer_cfg;
+	bool cfg_401_cooldown = false;
 	pthread_mutex_lock(&g_daap_auth_mu);
 	if (has_xtok && orig_h != 0u && g_daap_last_401_xtok_h == orig_h &&
 	    (nowMs - g_daap_last_401_ms) < 60000LL) {
 		xtok_just_401 = true;
 	}
-	if (nowMs < g_daap_use_cfg_until_ms) {
+	uint32_t cached_cfg_h = (g_daap_cfg_tok.length > 0u && g_daap_cfg_tok.UTF8String != NULL)
+	    ? rw_diag_fnv24(g_daap_cfg_tok.UTF8String, strlen(g_daap_cfg_tok.UTF8String)) : 0u;
+	if (cached_cfg_h != 0u && g_daap_cfg_401_xtok_h == cached_cfg_h &&
+	    nowMs < g_daap_cfg_401_until_ms) {
+		cfg_401_cooldown = true;
+	}
+	if (!cfg_401_cooldown && nowMs < g_daap_use_cfg_until_ms) {
 		prefer_cfg = true;
 	}
 	pthread_mutex_unlock(&g_daap_auth_mu);
@@ -18620,12 +18636,21 @@ rw_enrich_mzpurchase_daap_request(id req)
 	if (!has_xtok || xtok_just_401 || prefer_cfg) {
 		id acct = rw_dd_find_itunes_account(dsid);
 		secToken = rw_dd_resolve_secure_token(acct, cachedBuyXtok, cachedAnyXtok, &secSrc);
-		if (prefer_cfg || xtok_just_401 || secToken.length == 0u) {
+		if (!cfg_401_cooldown && (prefer_cfg || xtok_just_401 || secToken.length == 0u)) {
 			rw_daap_copy_cfg_session(dsid, &cfgTok, &cfgCookie, &cfgGuid);
 		}
 	}
 
-	bool has_cfg_tok = (cfgTok.length > 0u && cfgTok.UTF8String != NULL &&
+	uint32_t cfg_tok_h = (cfgTok.length > 0u && cfgTok.UTF8String != NULL)
+	    ? rw_diag_fnv24(cfgTok.UTF8String, strlen(cfgTok.UTF8String)) : 0u;
+	if (cfg_tok_h != 0u) {
+		pthread_mutex_lock(&g_daap_auth_mu);
+		if (g_daap_cfg_401_xtok_h == cfg_tok_h && nowMs < g_daap_cfg_401_until_ms) {
+			cfg_401_cooldown = true;
+		}
+		pthread_mutex_unlock(&g_daap_auth_mu);
+	}
+	bool has_cfg_tok = (!cfg_401_cooldown && cfgTok.length > 0u && cfgTok.UTF8String != NULL &&
 	    rw_dd_header_value_safe(cfgTok.UTF8String, 4096u));
 	bool has_sec_tok = (secToken.length > 0u && secToken.UTF8String != NULL &&
 	    rw_dd_header_value_safe(secToken.UTF8String, 4096u));
@@ -20054,11 +20079,13 @@ typedef enum {
 	RW_2FA_PROMPT_CANCEL = 0,
 	RW_2FA_PROMPT_SUBMIT = 1,
 	RW_2FA_PROMPT_PUSH_TRUSTED = 2,
+	RW_2FA_PROMPT_SEND_SMS = 3,
 } rw_2fa_prompt_res_t;
 
+/* otherBtnMode: 0 = none, 1 = send SMS, 2 = re-push to trusted devices */
 static rw_2fa_prompt_res_t
 rw_prompt_cfg_2fa_action(uint64_t dsid, NSString *customMsg, bool bypassCooldown,
-    bool allowPushBtn, char *out6, size_t out_cap)
+    int otherBtnMode, char *out6, size_t out_cap)
 {
 	if (out6 == NULL || out_cap < 7u) {
 		return RW_2FA_PROMPT_CANCEL;
@@ -20103,7 +20130,7 @@ rw_prompt_cfg_2fa_action(uint64_t dsid, NSString *customMsg, bool bypassCooldown
 		NSString *kTxtVals = rw_cf_notif_key("kCFUserNotificationTextFieldValuesKey", @"TextFieldValues");
 
 		NSString *msg = (customMsg.length > 0u) ? customMsg
-		    : @"已向你的受信任苹果设备推送登录验证（若未收到，可点「重新推送到其他设备」或在另一台苹果设备「设置 → Apple 账户 → 登录与安全性 → 获取验证码」查看），请输入 6 位验证码：";
+		    : @"已向你的受信任苹果设备推送登录验证；若身边没有受信任设备，可点「发送短信验证码」将验证码发送到受信任手机号，请输入 6 位验证码：";
 		NSMutableDictionary *opts = [NSMutableDictionary dictionaryWithDictionary:@{
 			kHdr: @"Apple ID 双重认证",
 			kMsg: msg,
@@ -20112,7 +20139,9 @@ rw_prompt_cfg_2fa_action(uint64_t dsid, NSString *customMsg, bool bypassCooldown
 			kTxtTitles: @[@"6 位验证码"],
 			kTxtVals: @[@""],
 		}];
-		if (allowPushBtn) {
+		if (otherBtnMode == 1) {
+			opts[kOtherBtn] = @"发送短信验证码";
+		} else if (otherBtnMode == 2) {
 			opts[kOtherBtn] = @"重新推送到其他设备";
 		}
 
@@ -20121,7 +20150,9 @@ rw_prompt_cfg_2fa_action(uint64_t dsid, NSString *customMsg, bool bypassCooldown
 			recvSt = fn_recv(notif, 90.0, &respFlags);
 			unsigned long btn = (unsigned long)(respFlags & 0x3u);
 			if (recvSt == 0) {
-				if (allowPushBtn && btn == 2ul) {
+				if (otherBtnMode == 1 && btn == 2ul) {
+					res = RW_2FA_PROMPT_SEND_SMS;
+				} else if (otherBtnMode == 2 && btn == 2ul) {
 					res = RW_2FA_PROMPT_PUSH_TRUSTED;
 				} else if (btn == 0ul) {
 					CFStringRef val = fn_val(notif, (__bridge CFStringRef)kTxtVals, 0);
@@ -20456,12 +20487,46 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 		char code6[8] = "";
 		NSString *promptMsg = nil;
 		rw_2fa_prompt_res_t pact = RW_2FA_PROMPT_CANCEL;
-		for (int pushPass = 0; pushPass < 2; pushPass++) {
-			pact = rw_prompt_cfg_2fa_action(dsid, promptMsg, pushPass > 0, pushPass == 0,
+		bool triedSms = false;
+		bool triedPush = false;
+		for (int actPass = 0; actPass < 3; actPass++) {
+			int otherMode = !triedSms ? 1 : (!triedPush ? 2 : 0);
+			pact = rw_prompt_cfg_2fa_action(dsid, promptMsg, actPass > 0, otherMode,
 			    code6, sizeof(code6));
+			if (pact == RW_2FA_PROMPT_SEND_SMS) {
+				triedSms = true;
+				NSString *smsBodyStr = [NSString stringWithFormat:@"{\"dsid\":%llu}",
+				    (unsigned long long)dsid];
+				NSData *smsReq = [smsBodyStr dataUsingEncoding:NSUTF8StringEncoding];
+				long stSms = 0L;
+				NSData *smsResp = rw_anisette_loopback_req(@"POST", @"/store/cfg_auth_sms",
+				    @"application/json", smsReq, &stSms);
+				NSString *smsPhone = nil;
+				NSString *smsErr = nil;
+				id sobj = (smsResp.length > 0u)
+				    ? [NSJSONSerialization JSONObjectWithData:smsResp options:0 error:nil] : nil;
+				if ([sobj isKindOfClass:[NSDictionary class]]) {
+					id pv = ((NSDictionary *)sobj)[@"phone"];
+					id ev = ((NSDictionary *)sobj)[@"error"];
+					if ([pv isKindOfClass:[NSString class]] && [(NSString *)pv length] > 0u) smsPhone = (NSString *)pv;
+					if ([ev isKindOfClass:[NSString class]]) smsErr = (NSString *)ev;
+				}
+				rw_log("redwood_store[appstored]: NativeBuyFallback cfg_sms_req dsid=%llu http=%ld phone=%.32s err=%.32s\n",
+				    (unsigned long long)dsid, stSms,
+				    smsPhone.UTF8String ?: "none", smsErr.UTF8String ?: "none");
+				if (stSms == 200L) {
+					promptMsg = [NSString stringWithFormat:@"已向受信任手机号 %@ 发送短信验证码，请输入 6 位验证码（未收到可点「重新推送到其他设备」）：",
+					    smsPhone ?: @"受信任手机号"];
+				} else {
+					promptMsg = [NSString stringWithFormat:@"短信发送失败 (%@，HTTP %ld)，可点「重新推送到其他设备」或在另一台苹果设备「设置 → Apple 账户 → 登录与安全性 → 获取验证码」查看：",
+					    smsErr ?: @"error", stSms];
+				}
+				continue;
+			}
 			if (pact != RW_2FA_PROMPT_PUSH_TRUSTED) {
 				break;
 			}
+			triedPush = true;
 			NSString *pushBodyStr = [NSString stringWithFormat:@"{\"dsid\":%llu}",
 			    (unsigned long long)dsid];
 			NSData *pushReq = [pushBodyStr dataUsingEncoding:NSUTF8StringEncoding];
@@ -20509,6 +20574,8 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 						pthread_mutex_lock(&g_daap_auth_mu);
 						g_daap_cfg_at_ms = 0LL;
 						g_daap_cfg_ttl_ms = 0LL;
+						g_daap_cfg_401_xtok_h = 0u;
+						g_daap_cfg_401_until_ms = 0LL;
 						pthread_mutex_unlock(&g_daap_auth_mu);
 					}
 					rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session_after_2fa dsid=%llu http=%ld reason=%.48s has_tok=%d ck=%d\n",
@@ -20927,6 +20994,8 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 				g_daap_cfg_cookie = nil;
 				g_daap_cfg_guid = nil;
 				g_daap_use_cfg_until_ms = 0LL;
+				g_daap_cfg_401_xtok_h = 0u;
+				g_daap_cfg_401_until_ms = 0LL;
 				pthread_mutex_unlock(&g_daap_auth_mu);
 				rw_log("redwood_store[appstored]: NativeBuyFallback cfg_session erased stale session dsid=%llu req_http=%ld st=%ld fail=%.20s erase_http=%ld\n",
 				    (unsigned long long)dsid, stCs0, diagCs0.plist_status, diagCs0.fail, stErase);
