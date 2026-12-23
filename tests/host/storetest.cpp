@@ -811,6 +811,18 @@ static void test_utf8_sanitizer_clean_headers_and_cfg_cs0() {
         "PET-prefixed token rejected");
   check(!rw_cfg_auth_should_submit_cred("user@example.com", "bad\npw", 0L, false),
         "control character rejected");
+  {
+    char long_tok[201];
+    memset(long_tok, 'A', 200);
+    long_tok[200] = '\0';
+    check(!rw_cfg_auth_should_submit_cred("user@example.com", long_tok, 0L, false),
+          "overlong token-like password rejected (>128 bytes)");
+    char valid_long_pw[129];
+    memset(valid_long_pw, 'p', 128);
+    valid_long_pw[128] = '\0';
+    check(rw_cfg_auth_should_submit_cred("user@example.com", valid_long_pw, 0L, false),
+          "128-byte password still accepted");
+  }
 
   check(rw_cfg_auth_is_success(0L, true, true), "cfg auth success requires status=0 + dsid + token");
   check(!rw_cfg_auth_is_success(0L, true, false), "cfg auth missing token is failure");

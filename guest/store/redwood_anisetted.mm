@@ -1578,6 +1578,7 @@ struct Gsa2FASrpResult {
 	std::string au;
 	long hsc = 0L;
 	long sess_status = 0L;
+	long gsa_ec = 0L;
 	bool already_sent = false;
 	std::string err;
 	int http_status = 503;
@@ -1592,6 +1593,7 @@ struct Gsa2FASrpResult {
 		au.clear();
 		hsc = 0L;
 		sess_status = 0L;
+		gsa_ec = 0L;
 		already_sent = false;
 		err.clear();
 		http_status = 503;
@@ -2844,8 +2846,9 @@ struct AnisetteState {
 				NSData *spdD = [cmpR[@"spd"] isKindOfClass:[NSData class]] ? (NSData *)cmpR[@"spd"] : nil;
 				if (st != 200L || cmpEc != 0L || !m2D.length || !spdD.length) {
 					rw_ani_diag_log("[redwood_anisetted] %s gsa complete failed http=%ld ec=%ld\n", tag, st, cmpEc);
-					out.err = "gsa_complete_failed";
-					out.http_status = 503;
+					out.gsa_ec = cmpEc;
+					out.err = (cmpEc == -22406L) ? "bad_credentials" : "gsa_complete_failed";
+					out.http_status = (cmpEc == -22406L) ? 401 : 503;
 					return false;
 				}
 				auto clear = proof.decrypt_session(
@@ -2929,6 +2932,12 @@ struct AnisetteState {
 
 		Gsa2FASrpResult srp_res;
 		if (!gsa_run_srp_for_2fa(aid, pw, mid, otp, rinfo, lu, dev_id, "cfg_auth_push", srp_res)) {
+			if (srp_res.gsa_ec == -22406L) {
+				pthread_mutex_lock(&mu);
+				cfg_pending_2fa.wipe();
+				cfg_last_outcome = "bad_credentials";
+				pthread_mutex_unlock(&mu);
+			}
 			out_err = srp_res.err.empty() ? "gsa_srp_failed" : srp_res.err;
 			return srp_res.http_status > 0 ? srp_res.http_status : 503;
 		}
@@ -3122,6 +3131,7 @@ struct AnisetteState {
 			}
 
 			NSMutableData *xmlMut = nil;
+			const size_t pw_len_diag = job->password.size();
 			@autoreleasepool {
 				NSString *idNs = [[NSString alloc] initWithBytes:job->apple_id.data()
 				                                          length:job->apple_id.size()
@@ -3260,7 +3270,7 @@ struct AnisetteState {
 				        st, respInst.length > 0u, hasLoc, hopSetSfValid)) {
 					reqSf = [hopSetSf copy];
 				}
-				rw_ani_diag_log("[redwood_anisetted] cfg_hop att=%d hop=%u decoy=%u/%u host=%.48s path=%.48s sf=%.16s set_sf=%.16s http=%ld ri=%d loc_host=%.48s ck_sent=[%.96s] jar=%zu blen=%lu len=%lu\n",
+				rw_ani_diag_log("[redwood_anisetted] cfg_hop att=%d hop=%u decoy=%u/%u host=%.48s path=%.48s sf=%.16s set_sf=%.16s http=%ld ri=%d loc_host=%.48s ck_sent=[%.96s] jar=%zu blen=%lu pwlen=%zu len=%lu\n",
 				    is_attempt1 ? 1 : 2, hop, decoy, max_decoys,
 				    curNSURL.host.UTF8String ?: "none", curNSURL.path.UTF8String ?: "/",
 				    hopSf.UTF8String ?: "none",
@@ -3268,7 +3278,7 @@ struct AnisetteState {
 				    st, respInst.length > 0u ? 1 : 0,
 				    locU.host.UTF8String ?: "none",
 				    sentCkNames.empty() ? "none" : sentCkNames.c_str(),
-				    jar.size(), (unsigned long)xmlMut.length, (unsigned long)resp.length);
+				    jar.size(), (unsigned long)xmlMut.length, pw_len_diag, (unsigned long)resp.length);
 				if (decoy < max_decoys && rw_auth_configurator_is_shield_decoy(st, respInst.length > 0u, hasLoc)) {
 					decoy++;
 					usleep(rw_cfg_auth_decoy_sleep_us(decoy));
@@ -3801,6 +3811,12 @@ struct AnisetteState {
 
 		Gsa2FASrpResult srp_res;
 		if (!gsa_run_srp_for_2fa(aid, pw, mid, otp, rinfo, lu, dev_id, "cfg_auth_sms", srp_res)) {
+			if (srp_res.gsa_ec == -22406L) {
+				pthread_mutex_lock(&mu);
+				cfg_pending_2fa.wipe();
+				cfg_last_outcome = "bad_credentials";
+				pthread_mutex_unlock(&mu);
+			}
 			const char *ec = srp_res.err.empty() ? "gsa_srp_failed" : srp_res.err.c_str();
 			out_json = std::string("{\"error\":\"") + ec + "\"}";
 			return srp_res.http_status > 0 ? srp_res.http_status : 503;

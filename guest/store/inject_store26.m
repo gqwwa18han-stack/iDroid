@@ -20517,6 +20517,9 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 				if (stSms == 200L) {
 					promptMsg = [NSString stringWithFormat:@"已向受信任手机号 %@ 发送短信验证码，请输入 6 位验证码（未收到可点「重新推送到其他设备」）：",
 					    smsPhone ?: @"受信任手机号"];
+				} else if ([smsErr isEqualToString:@"bad_credentials"]) {
+					promptMsg = @"当前缓存的登录凭证无效（GSA -22406），无法发送短信或验证。请点「取消」后重新输入 Apple 账户密码登录：";
+					triedPush = true;
 				} else {
 					promptMsg = [NSString stringWithFormat:@"短信发送失败 (%@，HTTP %ld)，可点「重新推送到其他设备」或在另一台苹果设备「设置 → Apple 账户 → 登录与安全性 → 获取验证码」查看：",
 					    smsErr ?: @"error", stSms];
@@ -20548,6 +20551,8 @@ rw_dd_maybe_rewrite_native_buy_dialog(id data, id task, NSURL *fallbackURL, bool
 			    pushErr.UTF8String ?: "none");
 			if (stPush == 200L) {
 				promptMsg = @"已重新向你的受信任苹果设备推送登录验证，请在其他苹果设备上点「允许」并输入 6 位验证码（或打开「设置 → Apple 账户 → 登录与安全性 → 获取验证码」）：";
+			} else if ([pushErr isEqualToString:@"bad_credentials"]) {
+				promptMsg = @"当前缓存的登录凭证无效（GSA -22406），请点「取消」后重新输入 Apple 账户密码登录：";
 			} else {
 				promptMsg = [NSString stringWithFormat:@"推送失败 (%@，HTTP %ld)，请在其他苹果设备「设置 → Apple 账户 → 登录与安全性 → 获取验证码」手动查看并输入 6 位验证码：",
 				    pushErr ?: @"error", stPush];
